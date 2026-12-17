@@ -1,0 +1,788 @@
+//! Trellis — a calm, local planner: projects + calendar + notes.
+//!
+//! Everything is stored in a single data folder (db.json + images/<project>/),
+//! by default `%APPDATA%/Trellis` on Windows.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod calendar;
+mod day;
+mod model;
+mod notes;
+mod overlay;
+mod sidebar;
+mod theme;
+mod widgets;
+
+use chrono::{Datelike, Duration, NaiveDate};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, RichText, Sense,
+    Stroke, Ui, UiBuilder, pos2, vec2,
+};
+use model::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration as StdDuration, Instant};
+use theme::*;
+use widgets::*;
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Week,
+    Month,
+}
+
+#[derive(Clone)]
+pub struct DragState {
+    pub task: Id,
+    pub from: NaiveDate,
+    pub title: String,
+    pub color: Color32,
+}
+
+#[derive(Clone)]
+pub enum PickTarget {
+    NewTaskDeadline,
+    CaptureDate,
+    TaskDeadline(Id),
+    TaskStart(Id),
+}
+
+#[derive(Clone)]
+pub struct DatePick {
+    pub target: PickTarget,
+    pub month: NaiveDate,
+    pub pos: Pos2,
+    pub opened: f64,
+}
+
+/// Flattened task info, used to paint rows / chips without holding borrows.
+#[derive(Clone)]
+pub struct RowData {
+    pub id: Id,
+    pub title: String,
+    pub color: Color32,
+    pub project_name: String,
+    pub done: bool,
+    pub repeating: bool,
+    pub repeat_label: String,
+    pub deadline: Option<NaiveDate>,
+    pub start: Option<NaiveDate>,
+}
+
+pub struct TrellisApp {
+    pub db: Db,
+    pub data_dir: PathBuf,
+    pub dirty: bool,
+    pub dirty_since: Option<Instant>,
+    pub last_save_err: Option<String>,
+
+    // navigation
+    pub view: ViewMode,
+    pub anchor: NaiveDate,
+    pub selected_project: Option<Id>,
+    pub last_project: Option<Id>,
+    pub day_h: Option<f32>,
+
+    // calendar drag & drop
+    pub drag: Option<DragState>,
+    pub day_rects: Vec<(NaiveDate, egui::Rect)>,
+
+    // add-task form
+    pub new_title: String,
+    pub new_repeat: Repeat,
+    pub new_deadline: Option<NaiveDate>,
+    pub focus_new_title: bool,
+
+    // inline task editor
+    pub editing: Option<Id>,
+
+    // quick capture
+    pub capture_text: String,
+    pub capture_project: Option<Id>,
+    pub capture_date: Option<NaiveDate>,
+
+    // project management
+    pub adding_project: Option<Category>,
+    pub new_project_name: String,
+    pub focus_add_project: bool,
+    pub confirm_delete: Option<Id>,
+
+    // notes / links / images
+    pub link_view: Option<String>,
+    pub preview_image: Option<String>,
+    pub textures: HashMap<String, egui::TextureHandle>,
+    pub focus_note: Option<(Id, bool)>,
+
+    // overlays
+    pub date_pick: Option<DatePick>,
+    pub toast: Option<(String, f64)>,
+}
+
+// ---------------------------------------------------------------------------
+// Small formatting helpers
+// ---------------------------------------------------------------------------
+
+/// "Wed 17"
+pub fn short_date(d: NaiveDate) -> String {
+    d.format("%a %-d").to_string()
+}
+
+/// "Today" / "Yesterday" / "Dec 17" / "Dec 17, 2025"
+pub fn friendly_date(d: NaiveDate, today: NaiveDate) -> String {
+    if d == today {
+        "Today".into()
+    } else if d == today - Duration::days(1) {
+        "Yesterday".into()
+    } else if d.year() == today.year() {
+        d.format("%b %-d").to_string()
+    } else {
+        d.format("%b %-d, %Y").to_string()
+    }
+}
+
+pub fn domain_of(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.trim_start_matches("www.").to_string()
+}
+
+pub fn short_link(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let s = rest.trim_start_matches("www.");
+    let mut out: String = s.chars().take(40).collect();
+    if s.chars().count() > 40 {
+        out.push('…');
+    }
+    out
+}
+
+pub fn now_time(ctx: &egui::Context) -> f64 {
+    ctx.input(|i| i.time)
+}
+
+/// Keep a popup of roughly `est` size on screen, anchored at `pos`.
+pub fn clamp_popup(ctx: &egui::Context, pos: Pos2, est: egui::Vec2) -> Pos2 {
+    let screen = ctx.content_rect();
+    let mut p = pos;
+    if p.y + est.y > screen.bottom() {
+        p.y = (pos.y - est.y - 34.0).max(screen.top() + 4.0);
+    }
+    if p.x + est.x > screen.right() {
+        p.x = (screen.right() - est.x - 6.0).max(screen.left() + 4.0);
+    }
+    p
+}
+
+/// Load (and cache) an image file as an egui texture. Returns id + pixel size.
+pub fn texture_for(
+    ctx: &egui::Context,
+    textures: &mut HashMap<String, egui::TextureHandle>,
+    path: &str,
+) -> Option<(egui::TextureId, egui::Vec2)> {
+    if let Some(handle) = textures.get(path) {
+        return Some((handle.id(), handle.resolution_vec2()));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    let color_image =
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    let handle = ctx.load_texture(format!("img:{path}"), color_image, egui::TextureOptions::LINEAR);
+    let size = handle.resolution_vec2();
+    textures.insert(path.to_string(), handle);
+    let handle = textures.get(path)?;
+    Some((handle.id(), size))
+}
+
+// ---------------------------------------------------------------------------
+// App logic helpers
+// ---------------------------------------------------------------------------
+
+impl TrellisApp {
+    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let data_dir = std::env::var_os("TRELLIS_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::data_dir()
+                    .map(|d| d.join("Trellis"))
+                    .unwrap_or_else(|| PathBuf::from("trellis-data"))
+            });
+        let _ = std::fs::create_dir_all(&data_dir);
+        let fresh = !data_dir.join(DB_FILE).exists();
+        let demo = fresh && std::env::var_os("TRELLIS_DEMO").is_some();
+        let db = if demo { Db::demo() } else { Db::load(&data_dir) };
+        let today = today();
+        // In the demo, open the "Grad project" notes panel so the whole app is visible.
+        let demo_project = if demo {
+            db.projects
+                .iter()
+                .find(|p| p.name == "Grad project")
+                .map(|p| p.id.clone())
+        } else {
+            None
+        };
+
+        Self {
+            db,
+            data_dir,
+            dirty: fresh,
+            dirty_since: Some(Instant::now()),
+            last_save_err: None,
+
+            view: ViewMode::Week,
+            anchor: today,
+            selected_project: demo_project.clone(),
+            last_project: demo_project.clone(),
+            capture_project: demo_project,
+            day_h: None,
+
+            drag: None,
+            day_rects: Vec::new(),
+
+            new_title: String::new(),
+            new_repeat: Repeat::None,
+            new_deadline: None,
+            focus_new_title: false,
+
+            editing: None,
+
+            capture_text: String::new(),
+            capture_date: None,
+
+            adding_project: None,
+            new_project_name: String::new(),
+            focus_add_project: false,
+            confirm_delete: None,
+
+            link_view: None,
+            preview_image: None,
+            textures: HashMap::new(),
+            focus_note: None,
+
+            date_pick: None,
+            toast: None,
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_since = Some(Instant::now());
+    }
+
+    pub fn save_now(&mut self) {
+        match self.db.save(&self.data_dir) {
+            Ok(()) => {
+                self.dirty = false;
+                self.dirty_since = None;
+                self.last_save_err = None;
+            }
+            Err(e) => {
+                self.last_save_err = Some(e.to_string());
+            }
+        }
+    }
+
+    fn default_project(&self) -> Option<Id> {
+        self.selected_project
+            .clone()
+            .filter(|id| self.db.project(id).is_some())
+            .or_else(|| {
+                self.last_project
+                    .clone()
+                    .filter(|id| self.db.project(id).is_some())
+            })
+            .or_else(|| self.db.projects.first().map(|p| p.id.clone()))
+    }
+
+    pub fn row_from_task(&self, t: &Task, done: bool) -> RowData {
+        let (color, project_name) = match self.db.project(&t.project) {
+            Some(p) => (project_color(p.color), p.name.clone()),
+            None => (FAINT, "Unknown".to_string()),
+        };
+        RowData {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            color,
+            project_name,
+            done,
+            repeating: t.is_repeating(),
+            repeat_label: t.repeat.short_label(),
+            deadline: t.deadline,
+            start: t.start,
+        }
+    }
+
+    /// Scheduled tasks for `day` (one-off + recurring instances), undone first.
+    pub fn rows_for_day(&self, day: NaiveDate) -> Vec<RowData> {
+        self.db
+            .instances_on(day)
+            .into_iter()
+            .map(|t| self.row_from_task(t, t.is_done_on(day)))
+            .collect()
+    }
+
+    /// Tasks whose deadline is `day` but which are not planned for that day.
+    pub fn due_rows_for_day(&self, day: NaiveDate) -> Vec<RowData> {
+        self.db
+            .deadlines_on(day)
+            .into_iter()
+            .map(|t| self.row_from_task(t, false))
+            .collect()
+    }
+
+    pub fn overdue_rows(&self, today: NaiveDate) -> Vec<RowData> {
+        self.db
+            .overdue(today)
+            .into_iter()
+            .map(|t| self.row_from_task(t, false))
+            .collect()
+    }
+
+    pub fn chip_info(row: &RowData, today: NaiveDate) -> ChipInfo {
+        let tag = if row.repeating {
+            None
+        } else {
+            row.deadline.map(|d| {
+                let color = if row.done {
+                    FAINT
+                } else if d < today {
+                    RED
+                } else if d <= today + Duration::days(2) {
+                    AMBER
+                } else {
+                    MUTED
+                };
+                (format!("due {}", short_date(d)), color)
+            })
+        };
+        ChipInfo {
+            title: row.title.clone(),
+            color: row.color,
+            done: row.done,
+            tag,
+            draggable: !row.repeating,
+        }
+    }
+
+    /// Tick the checkbox of a task for `day` (today for one-off tasks).
+    pub fn toggle_task(&mut self, id: &str, day: NaiveDate) {
+        let Some(i) = self.db.task_index(id) else {
+            return;
+        };
+        self.db.tasks[i].toggle_on(day);
+        let now_done = self.db.tasks[i].is_done_on(day);
+        let repeating = self.db.tasks[i].is_repeating();
+        let project = self.db.tasks[i].project.clone();
+        let title = self.db.tasks[i].title.clone();
+        if now_done && repeating {
+            let streak = self.db.streak(&project, today());
+            if streak >= 2 {
+                // Negative expiry: ui() fills in the real deadline with the current frame time.
+                self.toast = Some((format!("{streak}-day streak · {title}"), -1.0));
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub fn start_drag(&mut self, id: &str, from: NaiveDate) {
+        let Some(t) = self.db.tasks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if t.is_repeating() {
+            return;
+        }
+        let color = self
+            .db
+            .project(&t.project)
+            .map(|p| project_color(p.color))
+            .unwrap_or(ACCENT);
+        self.drag = Some(DragState {
+            task: t.id.clone(),
+            from,
+            title: t.title.clone(),
+            color,
+        });
+    }
+
+    pub fn submit_new_task(&mut self, day: NaiveDate, project: Option<Id>) {
+        let Some(pid) = project else { return };
+        let title = self.new_title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let repeat = match self.new_repeat {
+            Repeat::Weekly(days) if !days.iter().any(|d| *d) => {
+                weekly_on(day.weekday().num_days_from_monday() as usize)
+            }
+            r => r,
+        };
+        self.db
+            .add_task(&pid, &title, day, repeat, self.new_deadline);
+        self.new_title.clear();
+        self.new_deadline = None;
+        self.last_project = Some(pid);
+        self.focus_new_title = true;
+        self.mark_dirty();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe entry point
+// ---------------------------------------------------------------------------
+
+impl eframe::App for TrellisApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty {
+            self.save_now();
+        }
+
+        // Drop stale selection (project may have been deleted).
+        if let Some(id) = &self.selected_project {
+            if self.db.project(id).is_none() {
+                self.selected_project = None;
+            }
+        }
+
+        self.handle_global_keys(&ctx);
+        self.handle_paste(&ctx);
+        debug_screenshot(&ctx);
+
+        egui::Panel::top("top_bar")
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(14, 9)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
+
+        if self.selected_project.is_some() {
+            egui::Panel::right("right_panel")
+                .resizable(true)
+                .default_size(372.0)
+                .size_range(300.0..=560.0)
+                .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(14)))
+                .show(ui, |ui| self.right_panel(ui));
+        }
+
+        egui::Panel::left("left_panel")
+            .resizable(true)
+            .default_size(270.0)
+            .size_range(238.0..=360.0)
+            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(14)))
+            .show(ui, |ui| self.sidebar(ui));
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(12)))
+            .show(ui, |ui| self.center(ui));
+
+        self.date_picker_popup(&ctx);
+        self.preview_modal(&ctx);
+        self.handle_drag(&ctx);
+        // A negative expiry means "start the toast now" (used by actions that have no ctx).
+        if let Some((_, until)) = &mut self.toast {
+            if *until < 0.0 {
+                *until = now_time(&ctx) + 1.8;
+            }
+        }
+        self.toast_ui(&ctx);
+
+        // Debounced auto-save.
+        if self.dirty {
+            if self
+                .dirty_since
+                .map_or(true, |t| t.elapsed() > StdDuration::from_millis(350))
+            {
+                self.save_now();
+            }
+            ctx.request_repaint_after(StdDuration::from_millis(250));
+        }
+    }
+}
+
+impl TrellisApp {
+    /// Top bar: brand, view switch, date navigation, today's summary.
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let today = today();
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            // Little trellis mark: three stems on a frame.
+            let (logo, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            ui.painter().rect_filled(
+                logo,
+                CornerRadius::same(6),
+                mix(CARD_HI, ACCENT, 0.35),
+            );
+            let base = logo.bottom() - 5.0;
+            for (i, h) in [7.0_f32, 12.0, 9.0].iter().enumerate() {
+                let x = logo.left() + 6.0 + i as f32 * 5.0;
+                ui.painter().line_segment(
+                    [pos2(x, base), pos2(x, base - h)],
+                    Stroke::new(1.8, Color32::from_rgb(0xf3, 0xf6, 0xfc)),
+                );
+            }
+            ui.painter().line_segment(
+                [pos2(logo.left() + 4.0, logo.top() + 8.0), pos2(logo.right() - 4.0, logo.top() + 8.0)],
+                Stroke::new(1.4, Color32::from_rgb(0xf3, 0xf6, 0xfc)),
+            );
+
+            ui.add_space(2.0);
+            ui.label(RichText::new("Trellis").size(17.0).strong().color(TEXT));
+            ui.add_space(12.0);
+
+            // Week | Month segmented control
+            Frame::NONE
+                .fill(mix(PANEL, Color32::BLACK, 0.28))
+                .corner_radius(9)
+                .inner_margin(3)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if seg_button(ui, "Week", self.view == ViewMode::Week).clicked() {
+                        self.view = ViewMode::Week;
+                    }
+                    if seg_button(ui, "Month", self.view == ViewMode::Month).clicked() {
+                        self.view = ViewMode::Month;
+                    }
+                });
+
+            ui.add_space(6.0);
+            if soft_button(ui, "Today", TEXT).clicked() {
+                self.anchor = today;
+                self.editing = None;
+            }
+            if text_button(ui, "‹", MUTED, 18.0)
+                .on_hover_text("Previous")
+                .clicked()
+            {
+                self.nav(-1);
+            }
+            let label = self.period_label();
+            ui.label(RichText::new(label).size(14.5).strong().color(TEXT));
+            if text_button(ui, "›", MUTED, 18.0)
+                .on_hover_text("Next")
+                .clicked()
+            {
+                self.nav(1);
+            }
+
+            // Right side: today's progress + save state
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (done, planned) = self.db.day_progress_all(today);
+                if planned == 0 {
+                    ui.label(RichText::new("Nothing planned today").size(12.5).color(FAINT));
+                } else {
+                    let all_done = done >= planned;
+                    ui.label(
+                        RichText::new(format!("{done} of {planned} done today"))
+                            .size(12.5)
+                            .color(if all_done { GREEN } else { MUTED }),
+                    );
+                    progress_bar(
+                        ui,
+                        64.0,
+                        6.0,
+                        done as f32 / planned as f32,
+                        if all_done { GREEN } else { ACCENT },
+                    );
+                }
+                if let Some(err) = &self.last_save_err {
+                    ui.label(
+                        RichText::new(format!("Save failed: {err}"))
+                            .size(11.5)
+                            .color(RED),
+                    );
+                }
+            });
+        });
+    }
+
+    fn nav(&mut self, delta: i32) {
+        match self.view {
+            ViewMode::Week => self.anchor += Duration::days(7 * delta as i64),
+            ViewMode::Month => self.anchor = shift_months(self.anchor, delta),
+        }
+        self.editing = None;
+    }
+
+    fn period_label(&self) -> String {
+        match self.view {
+            ViewMode::Month => self.anchor.format("%B %Y").to_string(),
+            ViewMode::Week => {
+                let s = week_start(self.anchor);
+                let e = s + Duration::days(6);
+                if s.year() == e.year() && s.month() == e.month() {
+                    format!(
+                        "{} {} – {}, {}",
+                        s.format("%b"),
+                        s.day(),
+                        e.day(),
+                        e.year()
+                    )
+                } else if s.year() == e.year() {
+                    format!(
+                        "{} {} – {} {}, {}",
+                        s.format("%b"),
+                        s.day(),
+                        e.format("%b"),
+                        e.day(),
+                        e.year()
+                    )
+                } else {
+                    format!(
+                        "{} {}, {} – {} {}, {}",
+                        s.format("%b"),
+                        s.day(),
+                        s.year(),
+                        e.format("%b"),
+                        e.day(),
+                        e.year()
+                    )
+                }
+            }
+        }
+    }
+
+    /// Center area: calendar on top, draggable splitter, selected-day checklist below.
+    fn center(&mut self, ui: &mut Ui) {
+        let area = ui.available_rect_before_wrap();
+        let total_h = area.height();
+        let default_day_h = (total_h * 0.40).clamp(236.0, 330.0);
+        let max_day_h = (total_h - 200.0).max(170.0);
+        let day_h = self.day_h.unwrap_or(default_day_h).clamp(170.0, max_day_h);
+        let cal_h = (total_h - day_h - 10.0).max(120.0);
+
+        // Explicit rects: a scope_builder child must not disturb the panel's layout cursor.
+        let cal_rect = egui::Rect::from_min_size(area.min, vec2(area.width(), cal_h));
+        let sp_rect = egui::Rect::from_min_size(
+            pos2(area.left(), cal_rect.bottom() + 1.0),
+            vec2(area.width(), 8.0),
+        );
+        let dp_rect = egui::Rect::from_min_max(pos2(area.left(), sp_rect.bottom()), area.max);
+
+        self.day_rects.clear();
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(cal_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(cal_rect);
+                match self.view {
+                    ViewMode::Week => self.calendar_week(ui, cal_rect),
+                    ViewMode::Month => self.calendar_month(ui, cal_rect),
+                }
+            },
+        );
+
+        // Splitter handle
+        let sp_resp = ui.interact(sp_rect, ui.scope_id().with("splitter"), Sense::drag());
+        if sp_resp.hovered() || sp_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if sp_resp.dragged() {
+            self.day_h = Some((day_h - sp_resp.drag_delta().y).clamp(170.0, max_day_h));
+        }
+        let pill = egui::Rect::from_center_size(sp_rect.center(), vec2(46.0, 3.0));
+        let a = if sp_resp.hovered() || sp_resp.dragged() {
+            1.0
+        } else {
+            0.5
+        };
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(2), alpha(BORDER_HI, (255.0 * a) as u8));
+
+        // Day checklist panel
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(dp_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(dp_rect);
+                Frame::NONE
+                    .fill(PANEL)
+                    .corner_radius(14)
+                    .inner_margin(14)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height((dp_rect.height() - 28.0).max(0.0));
+                        self.day_panel(ui);
+                    });
+            },
+        );
+
+        // Reserve the whole area in the parent panel so its layout doesn't collapse.
+        ui.allocate_space(vec2(area.width(), area.height()));
+    }
+}
+
+/// Dev helper: set `TRELLIS_SCREENSHOT=out.png` to save the rendered window as a PNG
+/// (after `TRELLIS_SCREENSHOT_PASS` frames, default 6) and exit. Handy for docs / UI checks.
+fn debug_screenshot(ctx: &egui::Context) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static START: OnceLock<Instant> = OnceLock::new();
+    let Ok(path) = std::env::var("TRELLIS_SCREENSHOT") else {
+        return;
+    };
+    let start = START.get_or_init(Instant::now);
+    let due = match std::env::var("TRELLIS_SCREENSHOT_AT")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        // Wall-clock delay in ms, so a test driver can interact before the shot is taken.
+        Some(ms) => start.elapsed() >= StdDuration::from_millis(ms),
+        None => {
+            let pass: u64 = std::env::var("TRELLIS_SCREENSHOT_PASS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6);
+            ctx.cumulative_pass_nr() >= pass
+        }
+    };
+    if due && !REQUESTED.swap(true, Ordering::SeqCst) {
+        ctx.request_screenshot(move |img| {
+            let [w, h] = img.resolution();
+            let _ = image::save_buffer(
+                &path,
+                img.as_raw(),
+                w as u32,
+                h as u32,
+                image::ColorType::Rgba8,
+            );
+            std::process::exit(0);
+        });
+    }
+    ctx.request_repaint_after(StdDuration::from_millis(40));
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 780.0])
+            .with_min_inner_size([1024.0, 660.0])
+            .with_title("Trellis"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Trellis",
+        options,
+        Box::new(|cc| {
+            theme::setup(&cc.egui_ctx);
+            Ok(Box::new(TrellisApp::new(cc)))
+        }),
+    )
+}

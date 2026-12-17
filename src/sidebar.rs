@@ -1,0 +1,372 @@
+//! Left sidebar: quick capture + project list grouped by category.
+
+use crate::model::*;
+use crate::theme::*;
+use crate::widgets::*;
+use crate::{DatePick, PickTarget, TrellisApp, clamp_popup, now_time, short_date};
+use chrono::NaiveDate;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Layout, RichText,
+    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+impl TrellisApp {
+    pub fn sidebar(&mut self, ui: &mut Ui) {
+        let today = today();
+
+        // Keep the capture target valid.
+        if self
+            .capture_project
+            .as_ref()
+            .map_or(true, |id| self.db.project(id).is_none())
+        {
+            self.capture_project = self.default_project();
+        }
+
+        self.capture_card(ui, today);
+        ui.add_space(8.0);
+        self.projects_list(ui, today);
+    }
+
+    fn capture_card(&mut self, ui: &mut Ui, today: NaiveDate) {
+        let mut save = false;
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(12)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                // Header: CAPTURE + target project dropdown
+                let mut chosen_target: Option<Id> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("CAPTURE").size(10.5).strong().color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cur = self
+                            .capture_project
+                            .as_ref()
+                            .and_then(|id| self.db.project(id));
+                        let cur_name = cur
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "No project".into());
+                        let cur_color = cur.map(|p| project_color(p.color)).unwrap_or(FAINT);
+                        egui::ComboBox::from_id_salt("capture_proj")
+                            .selected_text(RichText::new(cur_name).size(11.5).color(cur_color))
+                            .width(116.0)
+                            .show_ui(ui, |ui| {
+                                for p in &self.db.projects {
+                                    if ui
+                                        .selectable_label(
+                                            self.capture_project.as_ref() == Some(&p.id),
+                                            &p.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_target = Some(p.id.clone());
+                                    }
+                                }
+                            });
+                    });
+                });
+                if let Some(c) = chosen_target {
+                    self.capture_project = Some(c);
+                }
+
+                ui.add_space(2.0);
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut self.capture_text)
+                        .hint_text(
+                            RichText::new("Dump a thought, idea, anything…")
+                                .size(12.5)
+                                .color(FAINT),
+                        )
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .frame(Frame::NONE.fill(INPUT).corner_radius(8).inner_margin(7)),
+                );
+                if resp.has_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command)
+                {
+                    save = true;
+                }
+
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let label = match self.capture_date {
+                        Some(d) => format!("Work on {}", short_date(d)),
+                        None => "Revisit…".into(),
+                    };
+                    let color = if self.capture_date.is_some() {
+                        ACCENT
+                    } else {
+                        MUTED
+                    };
+                    let r = tag(ui, &label, color, true);
+                    let r_rect = r.rect;
+                    if r.on_hover_text("Optional: also plan a task for that day")
+                        .clicked()
+                    {
+                        let pos = clamp_popup(
+                            ui.ctx(),
+                            r_rect.left_bottom() + vec2(0.0, 6.0),
+                            vec2(262.0, 312.0),
+                        );
+                        self.date_pick = Some(DatePick {
+                            target: PickTarget::CaptureDate,
+                            month: month_start(self.capture_date.unwrap_or(today)),
+                            pos,
+                            opened: now_time(ui.ctx()),
+                        });
+                    }
+                    if self.capture_date.is_some() && text_button(ui, "×", FAINT, 12.0).clicked() {
+                        self.capture_date = None;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can =
+                            !self.capture_text.trim().is_empty() && self.capture_project.is_some();
+                        let btn = ui.add_enabled(
+                            can,
+                            egui::Button::new(
+                                RichText::new("Save")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(0x10, 0x14, 0x1c)),
+                            )
+                            .fill(ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(7),
+                        );
+                        if btn.clicked() {
+                            save = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Goes into the project's notes · Ctrl+Enter")
+                        .size(10.5)
+                        .color(FAINT),
+                );
+            });
+
+        if save {
+            let ctx = ui.ctx().clone();
+            self.save_capture(&ctx);
+        }
+    }
+
+    fn save_capture(&mut self, ctx: &egui::Context) {
+        let Some(pid) = self.capture_project.clone() else {
+            return;
+        };
+        let text = self.capture_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(proj) = self.db.project(&pid) else {
+            return;
+        };
+        let pname = proj.name.clone();
+        let revisit = self.capture_date;
+        let _ = self.db.capture(&pid, &text, revisit);
+        self.capture_text.clear();
+        self.capture_date = None;
+        let msg = match revisit {
+            Some(d) => format!("Saved to {pname} · task on {}", short_date(d)),
+            None => format!("Saved to {pname}"),
+        };
+        self.toast = Some((msg, now_time(ctx) + 2.6));
+        self.last_project = Some(pid);
+        self.mark_dirty();
+    }
+
+    fn projects_list(&mut self, ui: &mut Ui, today: NaiveDate) {
+        let mut select: Option<Id> = None;
+        let mut add_cat: Option<Category> = None;
+        let mut add_commit: Option<(Category, String)> = None;
+        let mut cancel_add = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                for cat in Category::ALL {
+                    ui.add_space(8.0);
+
+                    let mut plus_clicked = false;
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, category_color(cat));
+                        ui.label(
+                            RichText::new(cat.label().to_uppercase())
+                                .size(10.5)
+                                .strong()
+                                .color(MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if text_button(ui, "+", MUTED, 17.0)
+                                .on_hover_text(format!("New {} project", cat.label().to_lowercase()))
+                                .clicked()
+                            {
+                                plus_clicked = true;
+                            }
+                        });
+                    });
+                    if plus_clicked {
+                        add_cat = Some(cat);
+                    }
+
+                    let projects: Vec<(Id, String, u8)> = self
+                        .db
+                        .projects
+                        .iter()
+                        .filter(|p| p.category == cat)
+                        .map(|p| (p.id.clone(), p.name.clone(), p.color))
+                        .collect();
+
+                    for (id, name, color) in &projects {
+                        let selected = self.selected_project.as_deref() == Some(id.as_str());
+                        let c = project_color(*color);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 30.0),
+                            Sense::click(),
+                        );
+                        let hover = ui
+                            .ctx()
+                            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1);
+                        let fill = if selected {
+                            mix(CARD, c, 0.16)
+                        } else {
+                            mix(Color32::TRANSPARENT, CARD, hover)
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                        if selected {
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(8),
+                                Stroke::new(1.0, alpha(c, 130)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        ui.painter()
+                            .circle_filled(pos2(rect.left() + 14.0, rect.center().y), 4.0, c);
+                        let text_color = if selected {
+                            TEXT
+                        } else {
+                            mix(MUTED, TEXT, 0.35 + 0.55 * hover)
+                        };
+                        let g = galley_single(
+                            ui,
+                            name,
+                            FontId::new(13.5, FontFamily::Proportional),
+                            text_color,
+                            (rect.width() - 46.0).max(20.0),
+                        );
+                        ui.painter().galley(
+                            pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0),
+                            g,
+                            text_color,
+                        );
+                        // Small dot on the right when something was done for this project today.
+                        if self.db.any_completion_on(id, today) {
+                            ui.painter().circle_filled(
+                                pos2(rect.right() - 13.0, rect.center().y),
+                                2.5,
+                                alpha(c, 220),
+                            );
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            select = Some(id.clone());
+                        }
+                    }
+
+                    if self.adding_project == Some(cat) {
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.new_project_name)
+                                    .hint_text("Project name…")
+                                    .desired_width((ui.available_width() - 4.0).max(60.0))
+                                    .frame(
+                                        Frame::NONE
+                                            .fill(INPUT)
+                                            .corner_radius(8)
+                                            .inner_margin(6),
+                                    ),
+                            );
+                            if self.focus_add_project {
+                                resp.request_focus();
+                                self.focus_add_project = false;
+                            }
+                            if resp.lost_focus() {
+                                // Commit on Enter or when clicking away, unless nothing was typed.
+                                let name = self.new_project_name.trim().to_string();
+                                if name.is_empty() {
+                                    cancel_add = true;
+                                } else {
+                                    add_commit = Some((cat, name));
+                                }
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel_add = true;
+                            }
+                        });
+                    } else if projects.is_empty() {
+                        ui.label(
+                            RichText::new("No projects yet — press + to add one")
+                                .size(11.5)
+                                .color(FAINT),
+                        );
+                    }
+                }
+
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new(
+                        "Click a project to open its notes.\nDrag tasks between days to reschedule.\nEverything is saved locally.",
+                    )
+                    .size(11.0)
+                    .color(FAINT),
+                );
+            });
+
+        if let Some(cat) = add_cat {
+            self.adding_project = Some(cat);
+            self.new_project_name.clear();
+            self.focus_add_project = true;
+        }
+        if cancel_add {
+            self.adding_project = None;
+            self.new_project_name.clear();
+        }
+        if let Some((cat, name)) = add_commit {
+            let p = self.db.add_project(cat, &name);
+            self.adding_project = None;
+            self.new_project_name.clear();
+            select = Some(p.id);
+            self.mark_dirty();
+        }
+        if let Some(id) = select {
+            self.toggle_select_project(&id);
+        }
+    }
+
+    fn toggle_select_project(&mut self, id: &str) {
+        if self.selected_project.as_deref() == Some(id) {
+            self.selected_project = None;
+            self.link_view = None;
+            self.editing = None;
+            self.confirm_delete = None;
+        } else {
+            self.selected_project = Some(id.to_string());
+            self.last_project = Some(id.to_string());
+            self.capture_project = Some(id.to_string());
+            self.link_view = None;
+            self.editing = None;
+            self.confirm_delete = None;
+        }
+    }
+}
