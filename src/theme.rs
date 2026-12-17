@@ -1,6 +1,5 @@
 //! Colours + global egui styling.
 
-use crate::model::Category;
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
 
 pub const BG: Color32 = Color32::from_rgb(0x14, 0x16, 0x1b);
@@ -34,12 +33,8 @@ pub fn project_color(idx: u8) -> Color32 {
     PALETTE[(idx as usize) % PALETTE.len()]
 }
 
-pub fn category_color(c: Category) -> Color32 {
-    match c {
-        Category::Projects => ACCENT,
-        Category::Growth => GREEN,
-        Category::Health => Color32::from_rgb(0xff, 0x9e, 0x64),
-    }
+pub fn category_color(c: &crate::model::Category) -> Color32 {
+    project_color(c.color)
 }
 
 /// Linear blend between two colours (`t` in 0..=1).

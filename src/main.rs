@@ -7,6 +7,7 @@
 
 mod calendar;
 mod day;
+mod day_view;
 mod model;
 mod notes;
 mod overlay;
@@ -20,7 +21,7 @@ use eframe::egui::{
     Stroke, Ui, UiBuilder, pos2, vec2,
 };
 use model::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration as StdDuration, Instant};
 use theme::*;
@@ -32,6 +33,7 @@ use widgets::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
+    Day,
     Week,
     Month,
 }
@@ -42,6 +44,58 @@ pub struct DragState {
     pub from: NaiveDate,
     pub title: String,
     pub color: Color32,
+}
+
+/// Dragging a note onto the calendar turns it into a task.
+#[derive(Clone)]
+pub struct NoteDrag {
+    pub note: Id,
+    pub title: String,
+    pub color: Color32,
+}
+
+/// Dragging a project onto another category in the sidebar.
+#[derive(Clone)]
+pub struct ProjectDrag {
+    pub project: Id,
+    pub name: String,
+    pub color: Color32,
+    pub from: Id,
+}
+
+/// Floating task details popup (opened by double-clicking a task).
+#[derive(Clone)]
+pub struct TaskPopup {
+    pub task: Id,
+    pub pos: Pos2,
+    pub opened: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimeDragMode {
+    Move,
+    Resize,
+}
+
+/// Dragging a task block (or unscheduled chip) inside the day timeline.
+#[derive(Clone)]
+pub struct TimeDrag {
+    pub task: Id,
+    pub mode: TimeDragMode,
+    pub grab_offset_min: f32,
+    pub orig_time: Option<u16>,
+    pub orig_len: u16,
+    /// Alt-drag made a duplicate up front; this is its id (and the original stays put).
+    pub is_copy: bool,
+}
+
+/// Screen geometry of the day timeline, used for drag-drop time snapping.
+#[derive(Clone, Copy)]
+pub struct DayTimeline {
+    pub grid_rect: egui::Rect,
+    pub clip_rect: egui::Rect,
+    pub grid_top: f32,
+    pub px_per_min: f32,
 }
 
 #[derive(Clone)]
@@ -72,6 +126,8 @@ pub struct RowData {
     pub repeat_label: String,
     pub deadline: Option<NaiveDate>,
     pub start: Option<NaiveDate>,
+    pub time: Option<u16>,
+    pub duration_min: u16,
 }
 
 pub struct TrellisApp {
@@ -87,10 +143,18 @@ pub struct TrellisApp {
     pub selected_project: Option<Id>,
     pub last_project: Option<Id>,
     pub day_h: Option<f32>,
+    pub week_scroll_anchor: bool,
 
     // calendar drag & drop
     pub drag: Option<DragState>,
     pub day_rects: Vec<(NaiveDate, egui::Rect)>,
+    pub day_panel_rect: Option<(NaiveDate, egui::Rect)>,
+    pub note_drag: Option<NoteDrag>,
+    pub project_drag: Option<ProjectDrag>,
+    pub category_rects: Vec<(Id, egui::Rect)>,
+    pub notes_drop_rect: Option<(Id, egui::Rect)>,
+    pub time_drag: Option<TimeDrag>,
+    pub day_timeline: Option<DayTimeline>,
 
     // add-task form
     pub new_title: String,
@@ -98,19 +162,28 @@ pub struct TrellisApp {
     pub new_deadline: Option<NaiveDate>,
     pub focus_new_title: bool,
 
-    // inline task editor
-    pub editing: Option<Id>,
+    // floating task details popup
+    pub task_popup: Option<TaskPopup>,
 
     // quick capture
     pub capture_text: String,
     pub capture_project: Option<Id>,
     pub capture_date: Option<NaiveDate>,
 
-    // project management
-    pub adding_project: Option<Category>,
+    // category + project management
+    pub adding_project: Option<Id>,
     pub new_project_name: String,
     pub focus_add_project: bool,
+    pub adding_category: bool,
+    pub new_category_name: String,
+    pub focus_add_category: bool,
+    pub renaming_category: Option<Id>,
+    pub rename_category_name: String,
+    pub focus_rename_category: bool,
+    pub confirm_delete_category: Option<Id>,
     pub confirm_delete: Option<Id>,
+    pub project_focus: bool,
+    pub collapsed_notes: HashSet<Id>,
 
     // notes / links / images
     pub link_view: Option<String>,
@@ -255,16 +328,24 @@ impl TrellisApp {
             last_project: demo_project.clone(),
             capture_project: demo_project,
             day_h: None,
+            week_scroll_anchor: true,
 
             drag: None,
             day_rects: Vec::new(),
+            day_panel_rect: None,
+            note_drag: None,
+            project_drag: None,
+            category_rects: Vec::new(),
+            notes_drop_rect: None,
+            time_drag: None,
+            day_timeline: None,
 
             new_title: String::new(),
             new_repeat: Repeat::None,
             new_deadline: None,
             focus_new_title: false,
 
-            editing: None,
+            task_popup: None,
 
             capture_text: String::new(),
             capture_date: None,
@@ -272,7 +353,16 @@ impl TrellisApp {
             adding_project: None,
             new_project_name: String::new(),
             focus_add_project: false,
+            adding_category: false,
+            new_category_name: String::new(),
+            focus_add_category: false,
+            renaming_category: None,
+            rename_category_name: String::new(),
+            focus_rename_category: false,
+            confirm_delete_category: None,
             confirm_delete: None,
+            project_focus: false,
+            collapsed_notes: HashSet::new(),
 
             link_view: None,
             preview_image: None,
@@ -331,6 +421,8 @@ impl TrellisApp {
             repeat_label: t.repeat.short_label(),
             deadline: t.deadline,
             start: t.start,
+            time: t.time,
+            duration_min: t.duration_min.max(15),
         }
     }
 
@@ -361,7 +453,7 @@ impl TrellisApp {
     }
 
     pub fn chip_info(row: &RowData, today: NaiveDate) -> ChipInfo {
-        let tag = if row.repeating {
+        let deadline = if row.repeating {
             None
         } else {
             row.deadline.map(|d| {
@@ -377,12 +469,19 @@ impl TrellisApp {
                 (format!("due {}", short_date(d)), color)
             })
         };
+        let time = row.time.map(|t| format_time(t));
+        let tag = match (time, deadline) {
+            (Some(t), Some((d, c))) => Some((format!("{t} · {d}"), c)),
+            (None, Some(d)) => Some(d),
+            (Some(t), None) => Some((t, FAINT)),
+            (None, None) => None,
+        };
         ChipInfo {
             title: row.title.clone(),
             color: row.color,
             done: row.done,
             tag,
-            draggable: !row.repeating,
+            draggable: true,
         }
     }
 
@@ -410,9 +509,6 @@ impl TrellisApp {
         let Some(t) = self.db.tasks.iter().find(|t| t.id == id) else {
             return;
         };
-        if t.is_repeating() {
-            return;
-        }
         let color = self
             .db
             .project(&t.project)
@@ -466,6 +562,19 @@ impl eframe::App for TrellisApp {
                 self.selected_project = None;
             }
         }
+        if self.selected_project.is_none() {
+            self.project_focus = false;
+        }
+        self.day_timeline = None;
+        self.day_panel_rect = None;
+        self.notes_drop_rect = None;
+        if self
+            .task_popup
+            .as_ref()
+            .map_or(false, |p| self.db.task_index(&p.task).is_none())
+        {
+            self.task_popup = None;
+        }
 
         self.handle_global_keys(&ctx);
         self.handle_paste(&ctx);
@@ -479,28 +588,37 @@ impl eframe::App for TrellisApp {
             )
             .show(ui, |ui| self.top_bar(ui));
 
-        if self.selected_project.is_some() {
-            egui::Panel::right("right_panel")
+        if self.project_focus && self.selected_project.is_some() {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(12)))
+                .show(ui, |ui| self.project_focus_ui(ui));
+        } else {
+            if self.selected_project.is_some() {
+                egui::Panel::right("right_panel")
+                    .resizable(true)
+                    .default_size(372.0)
+                    .size_range(300.0..=560.0)
+                    .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(14)))
+                    .show(ui, |ui| self.right_panel(ui));
+            }
+
+            egui::Panel::left("left_panel")
                 .resizable(true)
-                .default_size(372.0)
-                .size_range(300.0..=560.0)
+                .default_size(270.0)
+                .size_range(238.0..=360.0)
                 .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(14)))
-                .show(ui, |ui| self.right_panel(ui));
+                .show(ui, |ui| self.sidebar(ui));
+
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(12)))
+                .show(ui, |ui| self.center(ui));
         }
 
-        egui::Panel::left("left_panel")
-            .resizable(true)
-            .default_size(270.0)
-            .size_range(238.0..=360.0)
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::same(14)))
-            .show(ui, |ui| self.sidebar(ui));
-
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(12)))
-            .show(ui, |ui| self.center(ui));
-
+        self.task_popup_ui(&ctx);
         self.date_picker_popup(&ctx);
         self.preview_modal(&ctx);
+        self.handle_note_drag(&ctx);
+        self.handle_project_drag(&ctx);
         self.handle_drag(&ctx);
         // A negative expiry means "start the toast now" (used by actions that have no ctx).
         if let Some((_, until)) = &mut self.toast {
@@ -565,27 +683,58 @@ impl TrellisApp {
 
             ui.add_space(2.0);
             ui.label(RichText::new("Trellis").size(17.0).strong().color(TEXT));
+
+            if self.project_focus {
+                ui.add_space(10.0);
+                let name = self
+                    .selected_project
+                    .as_ref()
+                    .and_then(|id| self.db.project(id))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                ui.label(RichText::new(name).size(13.0).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if soft_button(ui, "Back to planner", TEXT).clicked() {
+                        self.project_focus = false;
+                    }
+                    ui.label(RichText::new("FOCUS").size(10.5).strong().color(ACCENT));
+                });
+                return;
+            }
+
             ui.add_space(12.0);
 
-            // Week | Month segmented control
+            // Day | Week | Month segmented control
             Frame::NONE
                 .fill(mix(PANEL, Color32::BLACK, 0.28))
                 .corner_radius(9)
                 .inner_margin(3)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    let mut chosen = None;
+                    if seg_button(ui, "Day", self.view == ViewMode::Day).clicked() {
+                        chosen = Some(ViewMode::Day);
+                    }
                     if seg_button(ui, "Week", self.view == ViewMode::Week).clicked() {
-                        self.view = ViewMode::Week;
+                        chosen = Some(ViewMode::Week);
                     }
                     if seg_button(ui, "Month", self.view == ViewMode::Month).clicked() {
-                        self.view = ViewMode::Month;
+                        chosen = Some(ViewMode::Month);
+                    }
+                    if let Some(v) = chosen {
+                        self.view = v;
+                        if v == ViewMode::Week {
+                            self.week_scroll_anchor = true;
+                        }
+                        self.task_popup = None;
                     }
                 });
 
             ui.add_space(6.0);
             if soft_button(ui, "Today", TEXT).clicked() {
                 self.anchor = today;
-                self.editing = None;
+                self.week_scroll_anchor = true;
+                self.task_popup = None;
             }
             if text_button(ui, "‹", MUTED, 18.0)
                 .on_hover_text("Previous")
@@ -635,14 +784,17 @@ impl TrellisApp {
 
     fn nav(&mut self, delta: i32) {
         match self.view {
+            ViewMode::Day => self.anchor += Duration::days(delta as i64),
             ViewMode::Week => self.anchor += Duration::days(7 * delta as i64),
             ViewMode::Month => self.anchor = shift_months(self.anchor, delta),
         }
-        self.editing = None;
+        self.week_scroll_anchor = true;
+        self.task_popup = None;
     }
 
     fn period_label(&self) -> String {
         match self.view {
+            ViewMode::Day => self.anchor.format("%A, %b %-d").to_string(),
             ViewMode::Month => self.anchor.format("%B %Y").to_string(),
             ViewMode::Week => {
                 let s = week_start(self.anchor);
@@ -697,6 +849,7 @@ impl TrellisApp {
         let dp_rect = egui::Rect::from_min_max(pos2(area.left(), sp_rect.bottom()), area.max);
 
         self.day_rects.clear();
+        self.day_panel_rect = Some((self.anchor, dp_rect));
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(cal_rect)
@@ -704,6 +857,7 @@ impl TrellisApp {
             |ui| {
                 ui.set_clip_rect(cal_rect);
                 match self.view {
+                    ViewMode::Day => self.calendar_day(ui, cal_rect),
                     ViewMode::Week => self.calendar_week(ui, cal_rect),
                     ViewMode::Month => self.calendar_month(ui, cal_rect),
                 }

@@ -3,7 +3,7 @@
 
 use chrono::{Datelike, Duration, Local, Months, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 use uuid::Uuid;
@@ -11,6 +11,22 @@ use uuid::Uuid;
 pub type Id = String;
 
 pub const DB_FILE: &str = "db.json";
+
+pub fn default_duration_min() -> u16 {
+    60
+}
+
+/// "09:30" for minutes from midnight.
+pub fn format_time(minutes: u16) -> String {
+    let m = minutes.min(24 * 60);
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Snap a minute value to `step` minutes, clamped to one day.
+pub fn snap_minutes(minutes: f32, step: u16) -> u16 {
+    let step = step.max(1) as f32;
+    ((minutes / step).round() * step).clamp(0.0, 24.0 * 60.0) as u16
+}
 
 pub fn today() -> NaiveDate {
     Local::now().date_naive()
@@ -55,22 +71,18 @@ pub fn new_id() -> Id {
     Uuid::new_v4().to_string()
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Category {
-    Projects,
-    Growth,
-    Health,
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Category {
+    pub id: Id,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: u8,
 }
 
 impl Category {
-    pub const ALL: [Category; 3] = [Category::Projects, Category::Growth, Category::Health];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Category::Projects => "Projects",
-            Category::Growth => "Growth",
-            Category::Health => "Health",
-        }
+    pub fn label(&self) -> &str {
+        &self.name
     }
 }
 
@@ -137,7 +149,8 @@ pub fn weekly_on(weekday_index: usize) -> Repeat {
 pub struct Project {
     pub id: Id,
     pub name: String,
-    pub category: Category,
+    /// Category id (see `Db::categories`).
+    pub category: Id,
     #[serde(default)]
     pub color: u8,
     #[serde(default = "today")]
@@ -159,6 +172,12 @@ pub struct Task {
     pub deadline: Option<NaiveDate>,
     #[serde(default)]
     pub repeat: Repeat,
+    /// Optional start time, minutes from midnight.
+    #[serde(default)]
+    pub time: Option<u16>,
+    /// Length of the time block in minutes (used when `time` is set).
+    #[serde(default = "default_duration_min")]
+    pub duration_min: u16,
     /// One-off tasks only.
     #[serde(default)]
     pub done: bool,
@@ -231,6 +250,9 @@ impl Task {
 pub struct Note {
     pub id: Id,
     pub project: Id,
+    /// Parent note for nested sub-notes.
+    #[serde(default)]
+    pub parent: Option<Id>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -247,6 +269,8 @@ pub struct Db {
     #[serde(default)]
     pub version: u32,
     #[serde(default)]
+    pub categories: Vec<Category>,
+    #[serde(default)]
     pub projects: Vec<Project>,
     #[serde(default)]
     pub tasks: Vec<Task>,
@@ -257,7 +281,8 @@ pub struct Db {
 impl Default for Db {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
+            categories: Vec::new(),
             projects: Vec::new(),
             tasks: Vec::new(),
             notes: Vec::new(),
@@ -265,23 +290,130 @@ impl Default for Db {
     }
 }
 
+/// Parse `db.json`, migrating v1 files whose project categories were the fixed
+/// enum names (`Projects`, `Growth`, `Health`) into editable categories.
+fn parse_db(text: &str) -> Result<Db, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let has_categories = value
+        .get("categories")
+        .and_then(|v| v.as_array())
+        .map_or(false, |a| !a.is_empty());
+    if !has_categories {
+        if let Some(obj) = value.as_object_mut() {
+            let mut categories = Db::default_categories();
+            if let Some(projects) = obj.get_mut("projects").and_then(|v| v.as_array_mut()) {
+                for project in projects {
+                    let Some(po) = project.as_object_mut() else {
+                        continue;
+                    };
+                    let Some(old) = po
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                    else {
+                        continue;
+                    };
+                    if old.is_empty() {
+                        continue;
+                    }
+                    let found = categories
+                        .iter()
+                        .find(|c| {
+                            c.name.eq_ignore_ascii_case(&old) || c.id.eq_ignore_ascii_case(&old)
+                        })
+                        .cloned();
+                    let cat = match found {
+                        Some(c) => c,
+                        None => {
+                            let mut base: String = old
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        '-'
+                                    }
+                                })
+                                .collect();
+                            base = base.trim_matches('-').to_string();
+                            if base.is_empty() {
+                                base = "category".into();
+                            }
+                            let mut id = base.clone();
+                            let mut n = 2;
+                            while categories.iter().any(|c| c.id == id) {
+                                id = format!("{base}-{n}");
+                                n += 1;
+                            }
+                            let c = Category {
+                                id,
+                                name: old.clone(),
+                                color: (categories.len() % 8) as u8,
+                            };
+                            categories.push(c.clone());
+                            c
+                        }
+                    };
+                    po.insert(
+                        "category".to_string(),
+                        serde_json::Value::String(cat.id),
+                    );
+                }
+            }
+            obj.insert(
+                "categories".to_string(),
+                serde_json::to_value(categories).map_err(|e| e.to_string())?,
+            );
+            obj.insert("version".to_string(), serde_json::Value::from(2));
+        }
+    }
+    let mut db: Db = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if db.categories.is_empty() {
+        db.categories = Db::default_categories();
+    }
+    Ok(db)
+}
+
 impl Db {
+    /// The starter categories (also used when migrating older databases).
+    pub fn default_categories() -> Vec<Category> {
+        vec![
+            Category {
+                id: "projects".into(),
+                name: "Projects".into(),
+                color: 0,
+            },
+            Category {
+                id: "growth".into(),
+                name: "Growth".into(),
+                color: 3,
+            },
+            Category {
+                id: "health".into(),
+                name: "Health".into(),
+                color: 6,
+            },
+        ]
+    }
+
     pub fn seed() -> Self {
         let mut db = Db::default();
-        let seeds: [(Category, &str, u8); 7] = [
-            (Category::Projects, "Grad project", 0),
-            (Category::Projects, "Business", 1),
-            (Category::Projects, "Games", 2),
-            (Category::Growth, "Learn Photoshop", 3),
-            (Category::Growth, "Reading", 4),
-            (Category::Health, "Meds", 5),
-            (Category::Health, "Gym", 6),
+        db.categories = Self::default_categories();
+        let seeds: [(&str, &str, u8); 7] = [
+            ("projects", "Grad project", 0),
+            ("projects", "Business", 1),
+            ("projects", "Games", 2),
+            ("growth", "Learn Photoshop", 3),
+            ("growth", "Reading", 4),
+            ("health", "Meds", 5),
+            ("health", "Gym", 6),
         ];
         for (category, name, color) in seeds {
             db.projects.push(Project {
                 id: new_id(),
                 name: name.to_string(),
-                category,
+                category: category.to_string(),
                 color,
                 created: today(),
             });
@@ -366,6 +498,21 @@ impl Db {
         }
         seed_task(&mut db, &gym, "Stretch 10 min", day(-8), Repeat::Daily, None, &last_two_weeks(false), false);
 
+        let timed: [(&str, &str, u16, u16); 5] = [
+            ("Grad project", "Literature review: chapter 2", 9 * 60, 90),
+            ("Grad project", "Write 300 words", 8 * 60, 60),
+            ("Business", "List 10 product ideas", 10 * 60, 45),
+            ("Learn Photoshop", "20 min Photoshop practice", 18 * 60, 30),
+            ("Gym", "Stretch 10 min", 7 * 60, 30),
+        ];
+        for (project, title, time, dur) in timed {
+            let p = pid(&db, project);
+            if let Some(t) = db.tasks.iter_mut().find(|t| t.project == p && t.title == title) {
+                t.time = Some(time);
+                t.duration_min = dur;
+            }
+        }
+
         let notes: [(&str, &str, &str, i64); 6] = [
             (
                 "Grad project",
@@ -411,6 +558,22 @@ impl Db {
                 db.notes[i].created = day(offset);
             }
         }
+        if let Some(parent) = db
+            .notes
+            .iter()
+            .find(|n| n.project == grad && n.title == "Thesis outline")
+            .map(|n| n.id.clone())
+        {
+            if let Some(sub) = db.add_subnote(
+                &parent,
+                "Chapter 2 — reading list",
+                "• Survey papers from the last 3 years\n• Methods comparison table\n• Note gaps for the proposal",
+            ) {
+                if let Some(i) = db.notes.iter().position(|n| n.id == sub.id) {
+                    db.notes[i].created = day(-1);
+                }
+            }
+        }
 
         db
     }
@@ -418,7 +581,7 @@ impl Db {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(DB_FILE);
         if let Ok(text) = fs::read_to_string(&path) {
-            match serde_json::from_str::<Db>(&text) {
+            match parse_db(&text) {
                 Ok(db) => return db,
                 Err(err) => {
                     // Never silently lose data: keep a copy of the unreadable file.
@@ -440,6 +603,61 @@ impl Db {
         Ok(())
     }
 
+    pub fn category(&self, id: &str) -> Option<&Category> {
+        self.categories.iter().find(|c| c.id == id)
+    }
+
+    pub fn category_mut(&mut self, id: &str) -> Option<&mut Category> {
+        self.categories.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn add_category(&mut self, name: &str) -> Category {
+        let color = (0u8..8)
+            .find(|c| !self.categories.iter().any(|cat| cat.color == *c))
+            .unwrap_or((self.categories.len() % 8) as u8);
+        let category = Category {
+            id: new_id(),
+            name: name.trim().to_string(),
+            color,
+        };
+        self.categories.push(category.clone());
+        category
+    }
+
+    pub fn rename_category(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(c) = self.category_mut(id) {
+            c.name = name.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete a category, moving its projects to the first remaining category.
+    /// The last category cannot be deleted.
+    pub fn delete_category(&mut self, id: &str) -> bool {
+        if self.categories.len() <= 1 || !self.categories.iter().any(|c| c.id == id) {
+            return false;
+        }
+        let fallback = self
+            .categories
+            .iter()
+            .find(|c| c.id != id)
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        for p in &mut self.projects {
+            if p.category == id {
+                p.category = fallback.clone();
+            }
+        }
+        self.categories.retain(|c| c.id != id);
+        true
+    }
+
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
@@ -452,12 +670,12 @@ impl Db {
         self.tasks.iter().position(|t| t.id == id)
     }
 
-    pub fn add_project(&mut self, category: Category, name: &str) -> Project {
+    pub fn add_project(&mut self, category: &str, name: &str) -> Project {
         let color = (self.projects.len() % 8) as u8;
         let project = Project {
             id: new_id(),
             name: name.trim().to_string(),
-            category,
+            category: category.to_string(),
             color,
             created: today(),
         };
@@ -488,6 +706,8 @@ impl Db {
             start: Some(start),
             deadline,
             repeat,
+            time: None,
+            duration_min: default_duration_min(),
             done: false,
             done_on: None,
             done_dates: BTreeSet::new(),
@@ -621,6 +841,7 @@ impl Db {
         let note = Note {
             id: new_id(),
             project: project.to_string(),
+            parent: None,
             title: title.trim().to_string(),
             body: body.to_string(),
             images: Vec::new(),
@@ -628,6 +849,184 @@ impl Db {
         };
         self.notes.push(note.clone());
         note
+    }
+
+    /// Notes at the top level of a project, newest first (indices into `self.notes`).
+    /// Notes whose parent no longer exists are treated as top-level.
+    pub fn root_notes_for(&self, project: &str) -> Vec<usize> {
+        let ids: HashSet<&str> = self
+            .notes
+            .iter()
+            .filter(|n| n.project == project)
+            .map(|n| n.id.as_str())
+            .collect();
+        let mut idxs: Vec<usize> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.project == project
+                    && n.parent
+                        .as_deref()
+                        .map_or(true, |p| p == n.id || !ids.contains(p))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        idxs.reverse();
+        idxs
+    }
+
+    /// Direct children of a note, newest first.
+    pub fn child_notes_for(&self, project: &str, parent: &str) -> Vec<usize> {
+        let mut idxs: Vec<usize> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.project == project && n.parent.as_deref() == Some(parent) && n.id != parent
+            })
+            .map(|(i, _)| i)
+            .collect();
+        idxs.reverse();
+        idxs
+    }
+
+    pub fn add_subnote(&mut self, parent_id: &str, title: &str, body: &str) -> Option<Note> {
+        let parent = self.notes.iter().find(|n| n.id == parent_id)?.clone();
+        let note = Note {
+            id: new_id(),
+            project: parent.project,
+            parent: Some(parent_id.to_string()),
+            title: title.trim().to_string(),
+            body: body.to_string(),
+            images: Vec::new(),
+            created: today(),
+        };
+        self.notes.push(note.clone());
+        Some(note)
+    }
+
+    /// Remove a note and all of its descendants. Returns the removed notes.
+    pub fn delete_note(&mut self, id: &str) -> Vec<Note> {
+        let mut victims = HashSet::new();
+        let mut queue = vec![id.to_string()];
+        while let Some(cur) = queue.pop() {
+            if !victims.insert(cur.clone()) {
+                continue;
+            }
+            for n in &self.notes {
+                if n.parent.as_deref() == Some(cur.as_str()) {
+                    queue.push(n.id.clone());
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        self.notes.retain(|n| {
+            if victims.contains(&n.id) {
+                removed.push(n.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Clone a task. `day` moves the copy's planned day; `time` overrides its
+    /// time slot (Some(None) clears it). Completion state is reset.
+    /// Copying a repeating task onto a specific day creates a one-off copy.
+    pub fn duplicate_task_on(
+        &mut self,
+        task_id: &str,
+        day: Option<NaiveDate>,
+        time: Option<Option<u16>>,
+    ) -> Option<Id> {
+        let src = self.tasks.iter().find(|t| t.id == task_id)?.clone();
+        let mut copy = src;
+        copy.id = new_id();
+        copy.created = today();
+        copy.done = false;
+        copy.done_on = None;
+        copy.done_dates.clear();
+        if let Some(d) = day {
+            copy.start = Some(d);
+            if copy.is_repeating() {
+                copy.repeat = Repeat::None;
+            }
+        }
+        if let Some(t) = time {
+            copy.time = t.map(|m| m.min(24 * 60 - 15));
+        }
+        let id = copy.id.clone();
+        self.tasks.push(copy);
+        Some(id)
+    }
+
+    fn task_from_note_data(&mut self, note: &Note, day: NaiveDate, time: Option<u16>) -> Id {
+        let title = if note.title.trim().is_empty() {
+            note_title_from(&note.body)
+        } else {
+            note.title.clone()
+        };
+        let task = self.add_task(&note.project, &title, day, Repeat::None, None);
+        let id = task.id.clone();
+        if let Some(i) = self.task_index(&id) {
+            self.tasks[i].notes = note.body.clone();
+            self.tasks[i].time = time.map(|t| t.min(24 * 60 - 15));
+            self.tasks[i].duration_min = default_duration_min();
+        }
+        id
+    }
+
+    /// Turn a note into a task. Direct children are re-parented to the note's
+    /// parent so no sub-notes disappear. Returns the removed note + task id.
+    pub fn note_to_task(
+        &mut self,
+        note_id: &str,
+        day: NaiveDate,
+        time: Option<u16>,
+    ) -> Option<(Note, Id)> {
+        let pos = self.notes.iter().position(|n| n.id == note_id)?;
+        let note = self.notes.remove(pos);
+        for n in &mut self.notes {
+            if n.parent.as_deref() == Some(note_id) {
+                n.parent = note.parent.clone();
+            }
+        }
+        let task_id = self.task_from_note_data(&note, day, time);
+        Some((note, task_id))
+    }
+
+    /// Create a task from a note while keeping the note in place (Alt-drag).
+    pub fn copy_note_to_task(&mut self, note_id: &str, day: NaiveDate, time: Option<u16>) -> Option<Id> {
+        let note = self.notes.iter().find(|n| n.id == note_id)?.clone();
+        Some(self.task_from_note_data(&note, day, time))
+    }
+
+    /// Turn a task into a note (title + description). With `keep_task` the
+    /// original task stays (Alt-drag). `project_override` lets a task move to
+    /// the project whose notes panel it was dropped on.
+    pub fn task_to_note(
+        &mut self,
+        task_id: &str,
+        project_override: Option<&str>,
+        keep_task: bool,
+    ) -> Option<Note> {
+        let task = self.tasks.iter().find(|t| t.id == task_id)?.clone();
+        let project = project_override
+            .filter(|pid| self.projects.iter().any(|p| p.id == *pid))
+            .map(str::to_string)
+            .unwrap_or_else(|| task.project.clone());
+        let title = if task.title.trim().is_empty() {
+            note_title_from(&task.notes)
+        } else {
+            task.title.clone()
+        };
+        let note = self.add_note(&project, &title, &task.notes);
+        if !keep_task {
+            self.delete_task(task_id);
+        }
+        Some(note)
     }
 
     /// Capture a thought into a project's notes. If `revisit` is set, also create
@@ -743,6 +1142,8 @@ mod tests {
             start: Some(d(2026, 12, 16)),
             deadline: Some(d(2026, 12, 18)),
             repeat: Repeat::Daily,
+            time: None,
+            duration_min: default_duration_min(),
             done: false,
             done_on: None,
             done_dates: BTreeSet::new(),
@@ -771,7 +1172,7 @@ mod tests {
     #[test]
     fn streak_counts_back_from_today_or_yesterday() {
         let mut db = Db::default();
-        let p = db.add_project(Category::Growth, "Photoshop");
+        let p = db.add_project("growth", "Photoshop");
         let mut t = db.add_task(&p.id, "Practice", d(2026, 12, 1), Repeat::Daily, None);
         let idx = db.task_index(&t.id).unwrap();
         for day in [13, 14, 15, 16] {
@@ -792,7 +1193,7 @@ mod tests {
     #[test]
     fn overdue_only_lists_past_undone_one_offs() {
         let mut db = Db::default();
-        let p = db.add_project(Category::Projects, "Grad");
+        let p = db.add_project("projects", "Grad");
         db.add_task(&p.id, "Old", d(2026, 12, 10), Repeat::None, None);
         let done = db.add_task(&p.id, "Finished", d(2026, 12, 10), Repeat::None, None);
         let idx = db.task_index(&done.id).unwrap();
@@ -808,7 +1209,7 @@ mod tests {
     #[test]
     fn capture_creates_note_and_optional_task() {
         let mut db = Db::default();
-        let p = db.add_project(Category::Projects, "Business");
+        let p = db.add_project("projects", "Business");
         let (note, task) = db.capture(&p.id, "Idea: sell templates\nmore detail", Some(d(2026, 12, 20)));
         assert!(task.is_some());
         let n = db.notes.iter().find(|n| n.id == note).unwrap();
@@ -837,7 +1238,7 @@ mod tests {
     #[test]
     fn one_off_toggle_records_completion_on_the_ticked_day() {
         let mut db = Db::default();
-        let p = db.add_project(Category::Projects, "Grad");
+        let p = db.add_project("projects", "Grad");
         let t = db.add_task(&p.id, "Assignment", d(2026, 12, 16), Repeat::None, Some(d(2026, 12, 18)));
         let idx = db.task_index(&t.id).unwrap();
         db.tasks[idx].toggle_on(d(2026, 12, 16));
@@ -853,7 +1254,7 @@ mod tests {
     #[test]
     fn deadlines_on_lists_only_tasks_not_planned_that_day() {
         let mut db = Db::default();
-        let p = db.add_project(Category::Projects, "Grad");
+        let p = db.add_project("projects", "Grad");
         db.add_task(&p.id, "Planned & due", d(2026, 12, 18), Repeat::None, Some(d(2026, 12, 18)));
         db.add_task(&p.id, "Due only", d(2026, 12, 16), Repeat::None, Some(d(2026, 12, 18)));
         let due: Vec<&str> = db.deadlines_on(d(2026, 12, 18)).iter().map(|t| t.title.as_str()).collect();
@@ -864,7 +1265,7 @@ mod tests {
     fn save_and_load_roundtrip_preserves_everything() {
         let dir = std::env::temp_dir().join(format!("trellis-test-{}", new_id()));
         let mut db = Db::default();
-        let p = db.add_project(Category::Health, "Gym");
+        let p = db.add_project("health", "Gym");
         let t = db.add_task(&p.id, "Lift", d(2026, 12, 14), Repeat::Weekly([true, false, true, false, true, false, false]), None);
         let idx = db.task_index(&t.id).unwrap();
         db.tasks[idx].toggle_on(d(2026, 12, 16));
@@ -889,13 +1290,198 @@ mod tests {
     #[test]
     fn notes_are_sorted_newest_first_per_project() {
         let mut db = Db::default();
-        let a = db.add_project(Category::Projects, "A");
-        let b = db.add_project(Category::Projects, "B");
+        let a = db.add_project("projects", "A");
+        let b = db.add_project("projects", "B");
         db.add_note(&a.id, "first", "");
         db.add_note(&b.id, "other", "");
         db.add_note(&a.id, "second", "");
         let idxs = db.notes_for(&a.id);
         let titles: Vec<&str> = idxs.iter().map(|i| db.notes[*i].title.as_str()).collect();
         assert_eq!(titles, vec!["second", "first"]);
+    }
+
+    #[test]
+    fn subnotes_nest_and_delete_with_their_parent() {
+        let mut db = Db::default();
+        let p = db.add_project("projects", "A");
+        let parent = db.add_note(&p.id, "Parent", "");
+        let child = db.add_subnote(&parent.id, "Child", "details").unwrap();
+        let grand = db.add_subnote(&child.id, "Grandchild", "").unwrap();
+        let root_titles: Vec<&str> = db
+            .root_notes_for(&p.id)
+            .iter()
+            .map(|&i| db.notes[i].title.as_str())
+            .collect();
+        assert_eq!(root_titles, vec!["Parent"]);
+        assert_eq!(
+            db.child_notes_for(&p.id, &parent.id)
+                .iter()
+                .map(|&i| db.notes[i].id.as_str())
+                .collect::<Vec<_>>(),
+            vec![child.id.as_str()]
+        );
+        let removed = db.delete_note(&parent.id);
+        assert_eq!(removed.len(), 3);
+        assert!(removed.iter().any(|n| n.id == grand.id));
+        assert!(db.notes.is_empty());
+    }
+
+    #[test]
+    fn note_becomes_task_with_description_and_reparents_children() {
+        let mut db = Db::default();
+        let p = db.add_project("projects", "A");
+        let note = db.add_note(&p.id, "Write intro", "First paragraph\nSecond paragraph");
+        let sub = db.add_subnote(&note.id, "Refs", "").unwrap();
+        let (removed, task_id) = db
+            .note_to_task(&note.id, d(2026, 12, 20), Some(9 * 60))
+            .unwrap();
+        assert_eq!(removed.id, note.id);
+        let t = db.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(t.title, "Write intro");
+        assert_eq!(t.notes, "First paragraph\nSecond paragraph");
+        assert_eq!(t.start, Some(d(2026, 12, 20)));
+        assert_eq!(t.time, Some(540));
+        assert_eq!(t.duration_min, 60);
+        let sub_after = db.notes.iter().find(|n| n.id == sub.id).unwrap();
+        assert_eq!(sub_after.parent, None);
+        assert_eq!(
+            db.root_notes_for(&p.id)
+                .iter()
+                .map(|&i| db.notes[i].id.clone())
+                .collect::<Vec<_>>(),
+            vec![sub.id]
+        );
+    }
+
+    #[test]
+    fn time_helpers_format_and_snap() {
+        assert_eq!(format_time(0), "00:00");
+        assert_eq!(format_time(9 * 60 + 30), "09:30");
+        assert_eq!(format_time(24 * 60), "24:00");
+        assert_eq!(snap_minutes(367.0, 15), 360);
+        assert_eq!(snap_minutes(368.0, 15), 375);
+    }
+
+    #[test]
+    fn old_task_json_gets_time_defaults() {
+        // Old task JSON (before time slots) still deserializes; Repeat::None is serialized as "None".
+        let task: Task = serde_json::from_str(
+            r#"{"id":"t","project":"p","title":"Old","notes":"","start":"2026-12-17","deadline":null,"repeat":"None","done":false,"done_on":null,"done_dates":[],"created":"2026-12-17"}"#,
+        )
+        .unwrap();
+        assert_eq!(task.time, None);
+        assert_eq!(task.duration_min, 60);
+    }
+
+    #[test]
+    fn old_note_json_gets_top_level_parent() {
+        let note: Note = serde_json::from_str(
+            r#"{"id":"n","project":"p","title":"Old","body":"","images":[],"created":"2026-12-17"}"#,
+        )
+        .unwrap();
+        assert_eq!(note.parent, None);
+    }
+
+    #[test]
+    fn old_database_categories_are_migrated() {
+        let db = parse_db(
+            r#"{
+              "version": 1,
+              "projects": [
+                {"id":"p1","name":"Grad","category":"Projects","color":0},
+                {"id":"p2","name":"Gym","category":"Health","color":1},
+                {"id":"p3","name":"Fun","category":"Side Quests","color":2}
+              ],
+              "tasks": [],
+              "notes": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(db.version, 2);
+        assert_eq!(db.categories.len(), 4);
+        assert_eq!(db.category("p1").is_none(), true);
+        assert_eq!(db.project("p1").unwrap().category, "projects");
+        assert_eq!(db.project("p2").unwrap().category, "health");
+        let side = db.category(&db.project("p3").unwrap().category).unwrap();
+        assert_eq!(side.name, "Side Quests");
+        assert_eq!(db.category("projects").unwrap().name, "Projects");
+    }
+
+    #[test]
+    fn custom_categories_can_be_added_renamed_and_deleted() {
+        let mut db = Db::seed();
+        let custom = db.add_category("Side Quests");
+        let p = db.add_project(&custom.id, "Dungeon");
+        assert_eq!(db.category(&custom.id).unwrap().name, "Side Quests");
+        assert!(db.rename_category(&custom.id, "Fun"));
+        assert_eq!(db.category(&custom.id).unwrap().name, "Fun");
+        assert!(db.delete_category(&custom.id));
+        assert!(db.category(&custom.id).is_none());
+        assert_eq!(db.project(&p.id).unwrap().category, "projects");
+        // Never allow deleting every category.
+        let ids: Vec<String> = db.categories.iter().map(|c| c.id.clone()).collect();
+        for id in ids.iter().take(ids.len() - 1) {
+            assert!(db.delete_category(id));
+        }
+        let last = db.categories[0].id.clone();
+        assert!(!db.delete_category(&last));
+        assert_eq!(db.categories.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_task_resets_completion_and_can_move_day_and_time() {
+        let mut db = Db::seed();
+        let p = db.add_project("projects", "A");
+        let t = db.add_task(&p.id, "Essay", d(2026, 12, 18), Repeat::None, None);
+        let i = db.task_index(&t.id).unwrap();
+        db.tasks[i].toggle_on(d(2026, 12, 18));
+        let copy = db
+            .duplicate_task_on(&t.id, Some(d(2026, 12, 19)), Some(Some(10 * 60)))
+            .unwrap();
+        let c = db.tasks.iter().find(|x| x.id == copy).unwrap();
+        assert_eq!(c.title, "Essay");
+        assert_eq!(c.start, Some(d(2026, 12, 19)));
+        assert_eq!(c.time, Some(600));
+        assert!(!c.done);
+        assert_eq!(c.done_on, None);
+        assert!(db.tasks.iter().find(|x| x.id == t.id).unwrap().done);
+        assert_eq!(db.tasks.len(), 2);
+    }
+
+    #[test]
+    fn task_and_note_convert_both_ways_with_copy_option() {
+        let mut db = Db::seed();
+        let p = db.add_project("projects", "A");
+        let q = db.add_project("growth", "B");
+        let t = db.add_task(&p.id, "Plan", d(2026, 12, 18), Repeat::None, None);
+        let i = db.task_index(&t.id).unwrap();
+        db.tasks[i].notes = "Step one\nStep two".into();
+        // Alt copy to notes keeps the task.
+        let note = db.task_to_note(&t.id, Some(&q.id), true).unwrap();
+        assert_eq!(note.project, q.id);
+        assert_eq!(note.title, "Plan");
+        assert_eq!(note.body, "Step one\nStep two");
+        assert!(db.task_index(&t.id).is_some());
+        // Moving the task into a note removes the task.
+        let moved = db.task_to_note(&t.id, None, false).unwrap();
+        assert_eq!(moved.title, "Plan");
+        assert!(db.task_index(&t.id).is_none());
+        // Copying a note to a task keeps the note.
+        let copied = db
+            .copy_note_to_task(&note.id, d(2026, 12, 20), Some(9 * 60))
+            .unwrap();
+        let ct = db.tasks.iter().find(|x| x.id == copied).unwrap();
+        assert_eq!(ct.notes, "Step one\nStep two");
+        assert_eq!(ct.time, Some(540));
+        assert!(db.notes.iter().any(|n| n.id == note.id));
+        // Moving a note removes only that note (children survive).
+        let note2 = db.add_note(&p.id, "Parent", "body");
+        let child = db.add_subnote(&note2.id, "Child", "").unwrap();
+        let (removed, made) = db
+            .note_to_task(&note2.id, d(2026, 12, 21), None)
+            .unwrap();
+        assert_eq!(removed.id, note2.id);
+        assert!(db.tasks.iter().any(|x| x.id == made));
+        assert_eq!(db.notes.iter().find(|n| n.id == child.id).unwrap().parent, None);
     }
 }

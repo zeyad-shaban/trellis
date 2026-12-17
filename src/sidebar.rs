@@ -182,9 +182,20 @@ impl TrellisApp {
 
     fn projects_list(&mut self, ui: &mut Ui, today: NaiveDate) {
         let mut select: Option<Id> = None;
-        let mut add_cat: Option<Category> = None;
-        let mut add_commit: Option<(Category, String)> = None;
+        let mut add_cat: Option<Id> = None;
+        let mut add_commit: Option<(Id, String)> = None;
         let mut cancel_add = false;
+        let mut drag_start: Option<Id> = None;
+        let mut start_rename: Option<(Id, String)> = None;
+        let mut rename_commit: Option<(Id, String)> = None;
+        let mut cancel_rename = false;
+        let mut delete_cat_click: Option<Id> = None;
+        let mut start_add_category = false;
+        let mut add_category_commit: Option<String> = None;
+        let mut cancel_add_category = false;
+        self.category_rects.clear();
+
+        let cats = self.db.categories.clone();
 
         egui::ScrollArea::vertical()
             .id_salt("sidebar_scroll")
@@ -192,37 +203,115 @@ impl TrellisApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
-                for cat in Category::ALL {
+                for cat in &cats {
                     ui.add_space(8.0);
-
+                    let section_top = ui.cursor().top();
+                    let cat_color = category_color(cat);
+                    let is_renaming = self.renaming_category.as_deref() == Some(cat.id.as_str());
                     let mut plus_clicked = false;
-                    ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.5, category_color(cat));
-                        ui.label(
-                            RichText::new(cat.label().to_uppercase())
-                                .size(10.5)
-                                .strong()
-                                .color(MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if text_button(ui, "+", MUTED, 17.0)
-                                .on_hover_text(format!("New {} project", cat.label().to_lowercase()))
-                                .clicked()
-                            {
-                                plus_clicked = true;
+                    let mut delete_clicked = false;
+                    let mut label_double_clicked = false;
+
+                    if is_renaming {
+                        ui.horizontal(|ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.5, cat_color);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.rename_category_name)
+                                    .hint_text("Category name…")
+                                    .desired_width((ui.available_width() - 4.0).max(60.0))
+                                    .frame(
+                                        Frame::NONE
+                                            .fill(INPUT)
+                                            .corner_radius(8)
+                                            .inner_margin(6),
+                                    ),
+                            );
+                            if self.focus_rename_category {
+                                resp.request_focus();
+                                self.focus_rename_category = false;
+                            }
+                            if resp.lost_focus() {
+                                let name = self.rename_category_name.trim().to_string();
+                                if name.is_empty() {
+                                    cancel_rename = true;
+                                } else {
+                                    rename_commit = Some((cat.id.clone(), name));
+                                }
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel_rename = true;
                             }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.5, cat_color);
+                            let label = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(cat.label().to_uppercase())
+                                            .size(10.5)
+                                            .strong()
+                                            .color(MUTED),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Double-click to rename");
+                            if label.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if label.double_clicked() {
+                                label_double_clicked = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if text_button(ui, "+", MUTED, 17.0)
+                                    .on_hover_text(format!(
+                                        "New project in {}",
+                                        cat.label().to_lowercase()
+                                    ))
+                                    .clicked()
+                                {
+                                    plus_clicked = true;
+                                }
+                                let confirming =
+                                    self.confirm_delete_category.as_deref() == Some(cat.id.as_str());
+                                if text_button(
+                                    ui,
+                                    "×",
+                                    if confirming { RED } else { FAINT },
+                                    14.0,
+                                )
+                                .on_hover_text(if confirming {
+                                    "Click again to delete category (its projects move to the first remaining category)"
+                                } else if cats.len() <= 1 {
+                                    "Keep at least one category"
+                                } else {
+                                    "Delete category"
+                                })
+                                .clicked()
+                                {
+                                    delete_clicked = true;
+                                }
+                            });
+                        });
+                    }
+                    if label_double_clicked {
+                        start_rename = Some((cat.id.clone(), cat.name.clone()));
+                    }
                     if plus_clicked {
-                        add_cat = Some(cat);
+                        add_cat = Some(cat.id.clone());
+                    }
+                    if delete_clicked {
+                        delete_cat_click = Some(cat.id.clone());
                     }
 
                     let projects: Vec<(Id, String, u8)> = self
                         .db
                         .projects
                         .iter()
-                        .filter(|p| p.category == cat)
+                        .filter(|p| p.category == cat.id)
                         .map(|p| (p.id.clone(), p.name.clone(), p.color))
                         .collect();
 
@@ -231,7 +320,7 @@ impl TrellisApp {
                         let c = project_color(*color);
                         let (rect, resp) = ui.allocate_exact_size(
                             vec2(ui.available_width(), 30.0),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
                         let hover = ui
                             .ctx()
@@ -277,15 +366,20 @@ impl TrellisApp {
                                 alpha(c, 220),
                             );
                         }
-                        if resp.hovered() {
+                        if resp.dragged() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        } else if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.drag_started() {
+                            drag_start = Some(id.clone());
                         }
                         if resp.clicked() {
                             select = Some(id.clone());
                         }
                     }
 
-                    if self.adding_project == Some(cat) {
+                    if self.adding_project.as_deref() == Some(cat.id.as_str()) {
                         ui.horizontal(|ui| {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.new_project_name)
@@ -308,7 +402,7 @@ impl TrellisApp {
                                 if name.is_empty() {
                                     cancel_add = true;
                                 } else {
-                                    add_commit = Some((cat, name));
+                                    add_commit = Some((cat.id.clone(), name));
                                 }
                             } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                 cancel_add = true;
@@ -321,17 +415,127 @@ impl TrellisApp {
                                 .color(FAINT),
                         );
                     }
+
+                    let section_bottom = ui.cursor().min.y + 2.0;
+                    self.category_rects.push((
+                        cat.id.clone(),
+                        egui::Rect::from_min_max(
+                            pos2(ui.max_rect().left(), section_top),
+                            pos2(ui.max_rect().right(), section_bottom),
+                        ),
+                    ));
                 }
 
-                ui.add_space(16.0);
+                ui.add_space(10.0);
+                if self.adding_category {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.new_category_name)
+                                .hint_text("New category name…")
+                                .desired_width((ui.available_width() - 4.0).max(60.0))
+                                .frame(
+                                    Frame::NONE
+                                        .fill(INPUT)
+                                        .corner_radius(8)
+                                        .inner_margin(6),
+                                ),
+                        );
+                        if self.focus_add_category {
+                            resp.request_focus();
+                            self.focus_add_category = false;
+                        }
+                        if resp.lost_focus() {
+                            let name = self.new_category_name.trim().to_string();
+                            if name.is_empty() {
+                                cancel_add_category = true;
+                            } else {
+                                add_category_commit = Some(name);
+                            }
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel_add_category = true;
+                        }
+                    });
+                } else if soft_button(ui, "+ New category", MUTED).clicked() {
+                    start_add_category = true;
+                }
+
+                ui.add_space(14.0);
                 ui.label(
                     RichText::new(
-                        "Click a project to open its notes.\nDrag tasks between days to reschedule.\nEverything is saved locally.",
+                        "Click a project to open its notes.\nDouble-click a category to rename it.\nDrag a project onto another category to move it.\nDrag notes onto days to make tasks, or tasks onto notes to turn them into notes.\nHold Alt while dragging tasks or notes to duplicate.",
                     )
                     .size(11.0)
                     .color(FAINT),
                 );
             });
+
+        if let Some((id, name)) = start_rename {
+            self.renaming_category = Some(id);
+            self.rename_category_name = name;
+            self.focus_rename_category = true;
+            self.confirm_delete_category = None;
+        }
+        if cancel_rename {
+            self.renaming_category = None;
+            self.rename_category_name.clear();
+        }
+        if let Some((id, name)) = rename_commit {
+            self.db.rename_category(&id, &name);
+            self.renaming_category = None;
+            self.rename_category_name.clear();
+            self.mark_dirty();
+        }
+        if let Some(id) = delete_cat_click {
+            if self.confirm_delete_category.as_deref() == Some(id.as_str()) {
+                if self.db.delete_category(&id) {
+                    self.confirm_delete_category = None;
+                    if self.renaming_category.as_deref() == Some(id.as_str()) {
+                        self.renaming_category = None;
+                    }
+                    if self.adding_project.as_deref() == Some(id.as_str()) {
+                        self.adding_project = None;
+                    }
+                    self.toast = Some(("Category deleted".into(), -1.0));
+                    self.mark_dirty();
+                } else {
+                    self.confirm_delete_category = None;
+                    self.toast = Some(("Keep at least one category".into(), -1.0));
+                }
+            } else {
+                self.confirm_delete_category = Some(id);
+            }
+        } else if self.confirm_delete_category.is_some()
+            && ui.ctx().input(|i| i.pointer.any_click())
+        {
+            // Clicking somewhere else cancels the pending delete.
+            self.confirm_delete_category = None;
+        }
+        if start_add_category {
+            self.adding_category = true;
+            self.new_category_name.clear();
+            self.focus_add_category = true;
+        }
+        if cancel_add_category {
+            self.adding_category = false;
+            self.new_category_name.clear();
+        }
+        if let Some(name) = add_category_commit {
+            let c = self.db.add_category(&name);
+            self.adding_category = false;
+            self.new_category_name.clear();
+            self.toast = Some((format!("Added category {}", c.name), -1.0));
+            self.mark_dirty();
+        }
+        if let Some(id) = drag_start {
+            if let Some(p) = self.db.project(&id) {
+                self.project_drag = Some(crate::ProjectDrag {
+                    project: id,
+                    name: p.name.clone(),
+                    color: project_color(p.color),
+                    from: p.category.clone(),
+                });
+            }
+        }
 
         if let Some(cat) = add_cat {
             self.adding_project = Some(cat);
@@ -343,7 +547,7 @@ impl TrellisApp {
             self.new_project_name.clear();
         }
         if let Some((cat, name)) = add_commit {
-            let p = self.db.add_project(cat, &name);
+            let p = self.db.add_project(&cat, &name);
             self.adding_project = None;
             self.new_project_name.clear();
             select = Some(p.id);
@@ -358,14 +562,15 @@ impl TrellisApp {
         if self.selected_project.as_deref() == Some(id) {
             self.selected_project = None;
             self.link_view = None;
-            self.editing = None;
+            self.task_popup = None;
             self.confirm_delete = None;
+            self.project_focus = false;
         } else {
             self.selected_project = Some(id.to_string());
             self.last_project = Some(id.to_string());
             self.capture_project = Some(id.to_string());
             self.link_view = None;
-            self.editing = None;
+            self.task_popup = None;
             self.confirm_delete = None;
         }
     }

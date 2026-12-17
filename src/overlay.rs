@@ -3,12 +3,71 @@
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::*;
-use crate::{PickTarget, TrellisApp, now_time};
+use crate::{PickTarget, TrellisApp, now_time, short_date};
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key, Layout,
-    Margin, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+    Margin, Pos2, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
 };
+
+/// A small floating pill following the pointer while dragging a task/note/project.
+fn drag_ghost(
+    ctx: &egui::Context,
+    pointer: Pos2,
+    title: &str,
+    color: Color32,
+    salt: &str,
+    copyable: bool,
+) {
+    let copying = copyable && ctx.input(|i| i.modifiers.alt);
+    let label = if copying {
+        format!("{title}  ·  Copy")
+    } else {
+        title.to_string()
+    };
+    let accent = if copying { ACCENT } else { color };
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique(salt),
+    ));
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let mut job = egui::text::LayoutJob::simple_singleline(label, font, TEXT);
+    job.wrap.max_width = 270.0;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let g = ctx.fonts_mut(|f| f.layout_job(job));
+    let w = g.size().x + 28.0;
+    let h = 26.0;
+    let r = egui::Rect::from_min_size(pointer + vec2(12.0, 14.0), vec2(w, h));
+    painter.rect_filled(r, CornerRadius::same(7), mix(CARD, accent, 0.24));
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(7),
+        Stroke::new(1.0, alpha(accent, 150)),
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(pos2(r.left() + 11.0, r.center().y), 3.2, accent);
+    painter.galley(
+        pos2(r.left() + 18.0, r.center().y - g.size().y / 2.0),
+        g,
+        TEXT,
+    );
+}
+
+fn drop_highlight(ctx: &egui::Context, rect: egui::Rect, color: Color32, salt: &str) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique(salt),
+    ));
+    painter.rect_filled(rect, CornerRadius::same(12), alpha(color, 26));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.8, alpha(color, 220)),
+        StrokeKind::Inside,
+    );
+}
 
 impl TrellisApp {
     fn pick_value(&self, t: &PickTarget) -> Option<NaiveDate> {
@@ -243,7 +302,177 @@ impl TrellisApp {
         }
     }
 
-    /// While dragging a task chip: highlight the target day + draw a ghost.
+    /// Calendar cell or day-checklist panel under the pointer.
+    fn drop_target_at(&self, pointer: Pos2) -> Option<(NaiveDate, egui::Rect)> {
+        if let Some((d, r)) = self.day_rects.iter().find(|(_, r)| r.contains(pointer)) {
+            return Some((*d, *r));
+        }
+        if let Some((d, r)) = &self.day_panel_rect {
+            if r.contains(pointer) {
+                return Some((*d, *r));
+            }
+        }
+        None
+    }
+
+    /// Time slot (snapped to 15 min) if `pointer` is over the day timeline grid.
+    fn timeline_slot_at(&self, pointer: Pos2) -> Option<u16> {
+        let t = self.day_timeline?;
+        if !t.grid_rect.contains(pointer) || !t.clip_rect.contains(pointer) {
+            return None;
+        }
+        let raw = (pointer.y - t.grid_top) / t.px_per_min
+            + crate::day_view::DAY_START_MIN as f32;
+        let start = snap_minutes(raw, 15);
+        Some(
+            start
+                .clamp(crate::day_view::DAY_START_MIN, 24 * 60 - 60)
+                .min(24 * 60 - 15),
+        )
+    }
+
+    /// While dragging a note: highlight the day under the pointer and turn the
+    /// note into a task on release (with a time slot when dropped on the Day timeline).
+    pub fn handle_note_drag(&mut self, ctx: &egui::Context) {
+        let Some(drag) = self.note_drag.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.note_drag = None;
+            return;
+        }
+        let pointer = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let target = pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)));
+
+        if let Some((_, _, rect)) = target {
+            drop_highlight(ctx, rect, drag.color, "note_drop_target");
+        }
+        if let Some(p) = pointer {
+            drag_ghost(ctx, p, &drag.title, drag.color, "note_drag_ghost", true);
+        }
+
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            let copy = ctx.input(|i| i.modifiers.alt);
+            if let Some((p, day, _)) = target {
+                let time = if day == self.anchor {
+                    self.timeline_slot_at(p)
+                } else {
+                    None
+                };
+                let created = if copy {
+                    self.db
+                        .copy_note_to_task(&drag.note, day, time)
+                        .map(|id| (None, id))
+                } else {
+                    self.db
+                        .note_to_task(&drag.note, day, time)
+                        .map(|(note, id)| (Some(note), id))
+                };
+                if let Some((removed, task_id)) = created {
+                    if let Some(note) = removed {
+                        let img_dir = project_images_dir(&self.data_dir, &note.project);
+                        for fname in &note.images {
+                            let path = img_dir.join(fname);
+                            let _ = std::fs::remove_file(&path);
+                            self.textures.remove(&path.to_string_lossy().to_string());
+                        }
+                        self.collapsed_notes.remove(&note.id);
+                        if self
+                            .focus_note
+                            .as_ref()
+                            .map_or(false, |(id, _)| id == &note.id)
+                        {
+                            self.focus_note = None;
+                        }
+                    }
+                    let title = self
+                        .db
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == task_id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    let when = match time {
+                        Some(t) => format!("{} {}", short_date(day), format_time(t)),
+                        None => short_date(day),
+                    };
+                    self.toast = Some((
+                        format!(
+                            "{} on {when} · {title}",
+                            if copy { "Task copied" } else { "Task created" }
+                        ),
+                        now_time(ctx) + 2.2,
+                    ));
+                    self.anchor = day;
+                    self.task_popup = None;
+                    self.mark_dirty();
+                }
+            }
+            self.note_drag = None;
+        }
+    }
+
+    /// While dragging a project in the sidebar: highlight the target category.
+    pub fn handle_project_drag(&mut self, ctx: &egui::Context) {
+        let Some(drag) = self.project_drag.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.project_drag = None;
+            return;
+        }
+        let pointer = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let target = pointer.and_then(|p| {
+            self.category_rects
+                .iter()
+                .find(|(_, r)| r.contains(p))
+                .map(|(c, r)| (p, c.clone(), *r))
+        });
+        if let Some((_, cat_id, rect)) = &target {
+            let c = self
+                .db
+                .category(cat_id)
+                .map(category_color)
+                .unwrap_or(ACCENT);
+            drop_highlight(ctx, *rect, c, "project_drop_target");
+        }
+        if let Some(p) = pointer {
+            drag_ghost(ctx, p, &drag.name, drag.color, "project_drag_ghost", false);
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some((_, cat, _)) = target {
+                let current = self.db.project(&drag.project).map(|p| p.category.clone());
+                if current.as_deref() != Some(cat.as_str()) {
+                    if let Some(p) = self.db.project_mut(&drag.project) {
+                        p.category = cat.clone();
+                    }
+                    let cat_name = self
+                        .db
+                        .category(&cat)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                    self.toast = Some((
+                        format!("Moved {} to {}", drag.name, cat_name),
+                        now_time(ctx) + 2.0,
+                    ));
+                    self.mark_dirty();
+                }
+            }
+            let _ = drag.from;
+            self.project_drag = None;
+        }
+    }
+
+    /// While dragging a task (calendar chip or checklist row): highlight a day,
+    /// the Day timeline grid, or the notes panel. Alt duplicates instead of moving.
     pub fn handle_drag(&mut self, ctx: &egui::Context) {
         let Some(drag) = self.drag.clone() else {
             return;
@@ -253,83 +482,91 @@ impl TrellisApp {
             self.drag = None;
             return;
         }
+        let alt = ctx.input(|i| i.modifiers.alt);
         let pointer = ctx.input(|i| {
             i.pointer
                 .interact_pos()
                 .or_else(|| i.pointer.latest_pos())
         });
-        let target = pointer.and_then(|p| {
-            self.day_rects
-                .iter()
-                .find(|(_, r)| r.contains(p))
-                .map(|(d, r)| (*d, *r))
+        let day_target = pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)));
+        let notes_target = pointer.and_then(|p| {
+            self.notes_drop_rect
+                .as_ref()
+                .filter(|(_, r)| r.contains(p))
+                .map(|(pid, r)| (p, pid.clone(), *r))
         });
 
-        if let Some((d, rect)) = target {
-            if d != drag.from {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    egui::Id::unique("drag_overlay"),
-                ));
-                painter.rect_filled(rect, CornerRadius::same(12), alpha(ACCENT, 24));
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(12),
-                    Stroke::new(1.8, alpha(ACCENT, 220)),
-                    StrokeKind::Inside,
-                );
+        if let Some((p, d, rect)) = day_target {
+            let drop_time = self.timeline_slot_at(p);
+            if d != drag.from || drop_time.is_some() {
+                drop_highlight(ctx, rect, drag.color, "drag_overlay");
             }
+        } else if let Some((_, _, rect)) = notes_target {
+            drop_highlight(ctx, rect, drag.color, "notes_drop_target");
         }
 
         if let Some(p) = pointer {
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Tooltip,
-                egui::Id::unique("drag_ghost"),
-            ));
-            let font = FontId::new(12.5, FontFamily::Proportional);
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                drag.title.clone(),
-                font,
-                TEXT,
-            );
-            job.wrap.max_width = 240.0;
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            job.wrap.overflow_character = Some('…');
-            let g = ctx.fonts_mut(|f| f.layout_job(job));
-            let w = g.size().x + 26.0;
-            let h = 26.0;
-            let r = egui::Rect::from_min_size(p + vec2(12.0, 14.0), vec2(w, h));
-            painter.rect_filled(r, CornerRadius::same(7), mix(CARD, drag.color, 0.30));
-            painter.rect_stroke(
-                r,
-                CornerRadius::same(7),
-                Stroke::new(1.2, alpha(drag.color, 220)),
-                StrokeKind::Inside,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_size(r.min + vec2(4.0, 6.0), vec2(3.0, h - 12.0)),
-                CornerRadius::same(2),
-                drag.color,
-            );
-            painter.galley(
-                pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0),
-                g,
-                TEXT,
-            );
+            drag_ghost(ctx, p, &drag.title, drag.color, "drag_ghost", true);
         }
 
         if !ctx.input(|i| i.pointer.primary_down()) {
-            if let Some((d, _)) = target {
-                if d != drag.from {
-                    if let Some(i) = self.db.task_index(&drag.task) {
-                        if !self.db.tasks[i].is_repeating() {
-                            self.db.tasks[i].start = Some(d);
-                            self.anchor = d;
-                            self.editing = None;
-                            self.mark_dirty();
+            if let Some((_, notes_pid, _)) = notes_target {
+                let keep_task = alt;
+                if let Some(note) = self.db.task_to_note(&drag.task, Some(&notes_pid), keep_task) {
+                    let msg = if keep_task {
+                        format!("Note copied · {}", note.title)
+                    } else {
+                        format!("Task turned into note · {}", note.title)
+                    };
+                    self.toast = Some((msg, now_time(ctx) + 2.2));
+                    if !keep_task {
+                        if let Some(p) = &self.task_popup {
+                            if p.task == drag.task {
+                                self.task_popup = None;
+                            }
                         }
                     }
+                    self.mark_dirty();
+                }
+            } else if let Some((p, d, _)) = day_target {
+                let drop_time = self.timeline_slot_at(p);
+                let repeating = self
+                    .db
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == drag.task)
+                    .map(|t| t.is_repeating())
+                    .unwrap_or(false);
+                let should_act = d != drag.from || drop_time.is_some();
+                if should_act && (!repeating || drop_time.is_some() || alt) {
+                    if alt {
+                        let created = self.db.duplicate_task_on(
+                            &drag.task,
+                            Some(d),
+                            drop_time.map(Some),
+                        );
+                        if created.is_some() {
+                            let when = match drop_time {
+                                Some(t) => format!("{} {}", short_date(d), format_time(t)),
+                                None => short_date(d),
+                            };
+                            self.toast =
+                                Some((format!("Task copied to {when}"), now_time(ctx) + 2.0));
+                        }
+                    } else if let Some(i) = self.db.task_index(&drag.task) {
+                        if repeating {
+                            if let Some(t) = drop_time {
+                                self.db.tasks[i].time = Some(t);
+                            }
+                        } else {
+                            self.db.tasks[i].start = Some(d);
+                            if let Some(t) = drop_time {
+                                self.db.tasks[i].time = Some(t);
+                            }
+                        }
+                    }
+                    self.anchor = d;
+                    self.mark_dirty();
                 }
             }
             self.drag = None;
@@ -365,13 +602,19 @@ impl TrellisApp {
 
     /// Arrow keys move the selected day; Esc closes panels.
     pub fn handle_global_keys(&mut self, ctx: &egui::Context) {
-        if self.drag.is_some() {
-            return; // dragging: Esc is handled by handle_drag
+        if self.drag.is_some()
+            || self.note_drag.is_some()
+            || self.project_drag.is_some()
+            || self.time_drag.is_some()
+        {
+            return; // a drag handles its own Esc
         }
         if ctx.memory(|m| m.focused()).is_some() {
             return; // typing somewhere
         }
-        let overlay_open = self.date_pick.is_some() || self.preview_image.is_some();
+        let overlay_open = self.date_pick.is_some()
+            || self.preview_image.is_some()
+            || self.task_popup.is_some();
         if overlay_open {
             return;
         }
@@ -386,25 +629,25 @@ impl TrellisApp {
         });
         if left {
             self.anchor -= Duration::days(1);
-            self.editing = None;
+            self.week_scroll_anchor = true;
         }
         if right {
             self.anchor += Duration::days(1);
-            self.editing = None;
+            self.week_scroll_anchor = true;
         }
         if up {
-            self.anchor -= Duration::days(7);
-            self.editing = None;
+            self.anchor -= Duration::days(if self.view == crate::ViewMode::Day { 1 } else { 7 });
+            self.week_scroll_anchor = true;
         }
         if down {
-            self.anchor += Duration::days(7);
-            self.editing = None;
+            self.anchor += Duration::days(if self.view == crate::ViewMode::Day { 1 } else { 7 });
+            self.week_scroll_anchor = true;
         }
         if esc {
-            if self.link_view.is_some() {
+            if self.project_focus {
+                self.project_focus = false;
+            } else if self.link_view.is_some() {
                 self.link_view = None;
-            } else if self.editing.is_some() {
-                self.editing = None;
             } else if self.selected_project.is_some() {
                 self.selected_project = None;
                 self.confirm_delete = None;

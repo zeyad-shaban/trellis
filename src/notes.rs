@@ -1,4 +1,5 @@
-//! Right-hand panel: project details, progress, notes with links + pasted screenshots.
+//! Right-hand project panel: progress, nested notes, links + pasted screenshots,
+//! plus a full-width focus mode for writing.
 
 use crate::model::*;
 use crate::theme::*;
@@ -8,8 +9,50 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, Ui, vec2,
 };
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Default)]
+struct NoteAction {
+    changed: bool,
+    delete: Option<Id>,
+    toggle_collapse: Option<Id>,
+    add_subnote: Option<Id>,
+    open_link: Option<String>,
+    preview_image: Option<String>,
+    start_drag: Option<Id>,
+}
 
 impl TrellisApp {
+    /// Full-window focus mode: the project panel centered at a comfortable writing width.
+    pub fn project_focus_ui(&mut self, ui: &mut Ui) {
+        let avail = ui.available_size();
+        let w = avail.x.min(920.0);
+        let pad = ((avail.x - w) * 0.5).max(0.0);
+        ui.horizontal(|ui| {
+            if pad > 0.0 {
+                ui.add_space(pad);
+            }
+            ui.allocate_ui_with_layout(
+                vec2(w, avail.y),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    Frame::NONE
+                        .fill(PANEL)
+                        .corner_radius(16)
+                        .inner_margin(18)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let h = ui.available_height();
+                            ui.set_min_height(h);
+                            self.right_panel(ui);
+                        });
+                },
+            );
+        });
+    }
+
     pub fn right_panel(&mut self, ui: &mut Ui) {
         let Some(pid) = self.selected_project.clone() else {
             return;
@@ -28,19 +71,39 @@ impl TrellisApp {
         let color = project_color(self.db.projects[pidx].color);
 
         // ----- header -----
+        let mut close_project = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("PROJECT").size(10.5).strong().color(MUTED));
+            if self.project_focus {
+                tag(ui, "Focus", ACCENT, false);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if text_button(ui, "×", MUTED, 16.0)
                     .on_hover_text("Close notes")
                     .clicked()
                 {
-                    self.selected_project = None;
-                    self.editing = None;
-                    self.confirm_delete = None;
+                    close_project = true;
+                }
+                let tip = if self.project_focus {
+                    "Back to planner"
+                } else {
+                    "Focus on this project"
+                };
+                if focus_button(ui, self.project_focus)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.project_focus = !self.project_focus;
                 }
             });
         });
+        if close_project {
+            self.selected_project = None;
+            self.task_popup = None;
+            self.confirm_delete = None;
+            self.project_focus = false;
+            return;
+        }
 
         let name_resp = ui.add(
             egui::TextEdit::singleline(&mut self.db.projects[pidx].name)
@@ -58,25 +121,37 @@ impl TrellisApp {
         let mut delete_now = false;
         let mut cat_changed = false;
         ui.horizontal(|ui| {
-            let cur = self.db.projects[pidx].category;
+            let cur = self.db.projects[pidx].category.clone();
+            let cur_cat = self.db.category(&cur).cloned();
+            let cur_name = cur_cat
+                .as_ref()
+                .map(|c| c.label().to_string())
+                .unwrap_or_else(|| "Uncategorized".into());
+            let cur_color = cur_cat
+                .as_ref()
+                .map(category_color)
+                .unwrap_or(FAINT);
+            let cats = self.db.categories.clone();
+            let mut new_cat: Option<Id> = None;
             egui::ComboBox::from_id_salt("proj_cat")
-                .selected_text(
-                    RichText::new(cur.label())
-                        .size(12.0)
-                        .color(category_color(cur)),
-                )
-                .width(100.0)
+                .selected_text(RichText::new(cur_name).size(12.0).color(cur_color))
+                .width(120.0)
                 .show_ui(ui, |ui| {
-                    for c in Category::ALL {
+                    for c in &cats {
                         if ui
-                            .selectable_label(self.db.projects[pidx].category == c, c.label())
+                            .selectable_label(self.db.projects[pidx].category == c.id, &c.name)
                             .clicked()
                         {
-                            self.db.projects[pidx].category = c;
-                            cat_changed = true;
+                            new_cat = Some(c.id.clone());
                         }
                     }
                 });
+            if let Some(id) = new_cat {
+                if self.db.projects[pidx].category != id {
+                    self.db.projects[pidx].category = id;
+                    cat_changed = true;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let confirming = self.confirm_delete.as_deref() == Some(pid.as_str());
                 let label = if confirming {
@@ -112,9 +187,10 @@ impl TrellisApp {
             self.textures.retain(|k, _| !k.contains(&pid));
             self.selected_project = None;
             self.confirm_delete = None;
-            self.editing = None;
+            self.task_popup = None;
             self.link_view = None;
             self.preview_image = None;
+            self.project_focus = false;
             self.mark_dirty();
             return;
         }
@@ -232,8 +308,8 @@ impl TrellisApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let idxs = self.db.notes_for(&pid);
-                if idxs.is_empty() {
+                self.notes_drop_rect = Some((pid.clone(), ui.clip_rect()));
+                if self.db.root_notes_for(&pid).is_empty() {
                     Frame::NONE
                         .fill(CARD)
                         .corner_radius(12)
@@ -245,7 +321,7 @@ impl TrellisApp {
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(
-                                    "Write one above, or use Capture in the sidebar for quick thoughts. Click into a note and press Ctrl+V to attach a screenshot — it is copied into this project's folder, so it never gets lost.",
+                                    "Write one above, or use Capture in the sidebar for quick thoughts. Click into a note and press Ctrl+V to attach a screenshot — it is copied into this project's folder. Use + Subnote to nest sections, or drag a task here to turn it into a note.",
                                 )
                                 .size(12.0)
                                 .color(FAINT),
@@ -253,161 +329,298 @@ impl TrellisApp {
                         });
                 }
 
-                let mut changed = false;
-                let mut to_delete: Option<Id> = None;
-                let mut open_link: Option<String> = None;
-                let mut preview_img: Option<String> = None;
-
-                for idx in idxs {
-                    let note_id = self.db.notes[idx].id.clone();
-                    let created = self.db.notes[idx].created;
-
-                    Frame::NONE
-                        .fill(CARD)
-                        .corner_radius(12)
-                        .inner_margin(10)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(friendly_date(created, today))
-                                        .size(11.0)
-                                        .color(FAINT),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if text_button(ui, "Delete", FAINT, 11.5).clicked() {
-                                        to_delete = Some(note_id.clone());
-                                    }
-                                });
-                            });
-
-                            let title_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.db.notes[idx].title)
-                                    .id(egui::Id::unique(("note_title", &note_id)))
-                                    .hint_text(RichText::new("Title").size(15.0).color(FAINT))
-                                    .font(FontId::proportional(15.5))
-                                    .text_color(TEXT)
-                                    .frame(Frame::NONE)
-                                    .margin(Margin::symmetric(0, 2))
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if title_resp.changed() {
-                                changed = true;
-                            }
-                            if matches!(&self.focus_note, Some((fid, true)) if fid == &note_id) {
-                                title_resp.request_focus();
-                                self.focus_note = None;
-                            }
-
-                            let body_resp = ui.add(
-                                egui::TextEdit::multiline(&mut self.db.notes[idx].body)
-                                    .id(egui::Id::unique(("note_body", &note_id)))
-                                    .hint_text(
-                                        RichText::new("Write anything… paste links or screenshots")
-                                            .size(13.0)
-                                            .color(FAINT),
-                                    )
-                                    .font(FontId::proportional(13.5))
-                                    .text_color(TEXT)
-                                    .desired_rows(1)
-                                    .desired_width(f32::INFINITY)
-                                    .frame(
-                                        Frame::NONE
-                                            .fill(INPUT)
-                                            .corner_radius(8)
-                                            .inner_margin(8),
-                                    ),
-                            );
-                            if body_resp.changed() {
-                                changed = true;
-                            }
-
-                            // Links found in the body
-                            let links = extract_links(&self.db.notes[idx].body);
-                            if !links.is_empty() {
-                                ui.add_space(3.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                                    for url in links {
-                                        let resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(short_link(&url))
-                                                        .size(12.0)
-                                                        .color(ACCENT)
-                                                        .underline(),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text(url.clone());
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                        }
-                                        if resp.clicked() {
-                                            open_link = Some(url.clone());
-                                        }
-                                    }
-                                });
-                            }
-
-                            // Attached screenshots
-                            let images = self.db.notes[idx].images.clone();
-                            if !images.is_empty() {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    for fname in &images {
-                                        let path = img_dir.join(fname);
-                                        let key = path.to_string_lossy().to_string();
-                                        if let Some((tex, size)) =
-                                            texture_for(ui.ctx(), &mut self.textures, &key)
-                                        {
-                                            let h = 92.0;
-                                            let w = (h * size.x / size.y.max(1.0))
-                                                .clamp(48.0, 250.0);
-                                            let img_resp = ui.add(
-                                                egui::Image::new(
-                                                    egui::load::SizedTexture::new(tex, vec2(w, h)),
-                                                )
-                                                .corner_radius(8)
-                                                .sense(Sense::click()),
-                                            );
-                                            if img_resp.hovered() {
-                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            }
-                                            if img_resp.clicked() {
-                                                preview_img = Some(key.clone());
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
-
-                if changed {
+                let mut visited: HashSet<Id> = HashSet::new();
+                let mut pending_delete: Option<Id> = None;
+                let mut pending_changed = false;
+                self.render_notes_tree(
+                    ui,
+                    &pid,
+                    None,
+                    0,
+                    &img_dir,
+                    &mut visited,
+                    &mut pending_delete,
+                    &mut pending_changed,
+                );
+                if pending_changed {
                     self.mark_dirty();
                 }
-                if let Some(d) = to_delete {
-                    if let Some(pos) = self.db.notes.iter().position(|n| n.id == d) {
-                        let note = self.db.notes.remove(pos);
-                        for f in note.images {
-                            let p = img_dir.join(f);
-                            let _ = std::fs::remove_file(&p);
-                            self.textures.remove(&p.to_string_lossy().to_string());
-                        }
-                        self.mark_dirty();
-                    }
-                }
-                if let Some(u) = open_link {
-                    self.link_view = Some(u);
-                }
-                if let Some(k) = preview_img {
-                    self.preview_image = Some(k);
+                if let Some(id) = pending_delete {
+                    self.delete_note_ui(&img_dir, &id);
                 }
             });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_notes_tree(
+        &mut self,
+        ui: &mut Ui,
+        project: &str,
+        parent: Option<&str>,
+        depth: usize,
+        img_dir: &Path,
+        visited: &mut HashSet<Id>,
+        pending_delete: &mut Option<Id>,
+        pending_changed: &mut bool,
+    ) {
+        let idxs = match parent {
+            None => self.db.root_notes_for(project),
+            Some(p) => self.db.child_notes_for(project, p),
+        };
+        for idx in idxs {
+            if idx >= self.db.notes.len() {
+                continue;
+            }
+            let note_id = self.db.notes[idx].id.clone();
+            if !visited.insert(note_id.clone()) {
+                continue;
+            }
+            let action = self.note_card(ui, idx, depth, img_dir, &note_id);
+
+            if action.changed {
+                *pending_changed = true;
+            }
+            if let Some(tid) = action.toggle_collapse {
+                if !self.collapsed_notes.remove(&tid) {
+                    self.collapsed_notes.insert(tid);
+                }
+            }
+            if let Some(parent_id) = action.add_subnote {
+                if let Some(n) = self.db.add_subnote(&parent_id, "", "") {
+                    self.collapsed_notes.remove(&parent_id);
+                    self.focus_note = Some((n.id, true));
+                    *pending_changed = true;
+                }
+            }
+            if let Some(nid) = action.start_drag {
+                if let Some(n) = self.db.notes.iter().find(|x| x.id == nid).cloned() {
+                    let title = if n.title.trim().is_empty() {
+                        note_title_from(&n.body)
+                    } else {
+                        n.title.clone()
+                    };
+                    let color = self
+                        .db
+                        .project(&n.project)
+                        .map(|p| project_color(p.color))
+                        .unwrap_or(ACCENT);
+                    self.note_drag = Some(crate::NoteDrag {
+                        note: n.id.clone(),
+                        title,
+                        color,
+                    });
+                }
+            }
+            if let Some(url) = action.open_link {
+                self.link_view = Some(url);
+            }
+            if let Some(key) = action.preview_image {
+                self.preview_image = Some(key);
+            }
+            let deleted = action.delete.is_some();
+            if let Some(id) = action.delete {
+                if pending_delete.is_none() {
+                    *pending_delete = Some(id);
+                }
+            }
+            if !deleted && !self.collapsed_notes.contains(&note_id) {
+                self.render_notes_tree(
+                    ui,
+                    project,
+                    Some(&note_id),
+                    depth + 1,
+                    img_dir,
+                    visited,
+                    pending_delete,
+                    pending_changed,
+                );
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    fn note_card(
+        &mut self,
+        ui: &mut Ui,
+        idx: usize,
+        depth: usize,
+        img_dir: &Path,
+        note_id: &Id,
+    ) -> NoteAction {
+        let mut action = NoteAction::default();
+        let today = today();
+        let project_id = self.db.notes[idx].project.clone();
+        let created = self.db.notes[idx].created;
+        let has_children = !self.db.child_notes_for(&project_id, note_id).is_empty();
+        let collapsed = self.collapsed_notes.contains(note_id);
+        let old_indent = ui.spacing().indent;
+        ui.spacing_mut().indent = 14.0 * depth as f32;
+        ui.indent(("note_depth", note_id), |ui| {
+            Frame::NONE
+                .fill(CARD)
+                .corner_radius(12)
+                .inner_margin(10)
+                .stroke(Stroke::new(1.0, BORDER))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let grip = drag_grip(ui).on_hover_text(
+                            "Drag onto a day to turn this note into a task",
+                        );
+                        if grip.drag_started() {
+                            action.start_drag = Some(note_id.clone());
+                        }
+                        if has_children {
+                            if disclosure(ui, !collapsed, MUTED)
+                                .on_hover_text("Collapse / expand sub-notes")
+                                .clicked()
+                            {
+                                action.toggle_collapse = Some(note_id.clone());
+                            }
+                        }
+                        ui.label(
+                            RichText::new(friendly_date(created, today))
+                                .size(11.0)
+                                .color(FAINT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if text_button(ui, "Delete", FAINT, 11.5).clicked() {
+                                action.delete = Some(note_id.clone());
+                            }
+                            if text_button(ui, "+ Subnote", MUTED, 11.5)
+                                .on_hover_text("Nest a note inside this one")
+                                .clicked()
+                            {
+                                action.add_subnote = Some(note_id.clone());
+                            }
+                        });
+                    });
+
+                    let title_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.db.notes[idx].title)
+                            .id(egui::Id::unique(("note_title", note_id)))
+                            .hint_text(RichText::new("Title").size(15.0).color(FAINT))
+                            .font(FontId::proportional(15.5))
+                            .text_color(TEXT)
+                            .frame(Frame::NONE)
+                            .margin(Margin::symmetric(0, 2))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if title_resp.changed() {
+                        action.changed = true;
+                    }
+                    if matches!(&self.focus_note, Some((fid, true)) if fid == note_id) {
+                        title_resp.request_focus();
+                        self.focus_note = None;
+                    }
+
+                    let body_resp = ui.add(
+                        egui::TextEdit::multiline(&mut self.db.notes[idx].body)
+                            .id(egui::Id::unique(("note_body", note_id)))
+                            .hint_text(
+                                RichText::new("Write anything… paste links or screenshots")
+                                    .size(13.0)
+                                    .color(FAINT),
+                            )
+                            .font(FontId::proportional(13.5))
+                            .text_color(TEXT)
+                            .desired_rows(1)
+                            .desired_width(f32::INFINITY)
+                            .frame(
+                                Frame::NONE
+                                    .fill(INPUT)
+                                    .corner_radius(8)
+                                    .inner_margin(8),
+                            ),
+                    );
+                    if body_resp.changed() {
+                        action.changed = true;
+                    }
+
+                    // Links found in the body
+                    let links = extract_links(&self.db.notes[idx].body);
+                    if !links.is_empty() {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for url in links {
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(short_link(&url))
+                                                .size(12.0)
+                                                .color(ACCENT)
+                                                .underline(),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(url.clone());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    action.open_link = Some(url.clone());
+                                }
+                            }
+                        });
+                    }
+
+                    // Attached screenshots
+                    let images = self.db.notes[idx].images.clone();
+                    if !images.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for fname in &images {
+                                let path = img_dir.join(fname);
+                                let key = path.to_string_lossy().to_string();
+                                if let Some((tex, size)) =
+                                    texture_for(ui.ctx(), &mut self.textures, &key)
+                                {
+                                    let h = 92.0;
+                                    let w = (h * size.x / size.y.max(1.0)).clamp(48.0, 250.0);
+                                    let img_resp = ui.add(
+                                        egui::Image::new(egui::load::SizedTexture::new(
+                                            tex,
+                                            vec2(w, h),
+                                        ))
+                                        .corner_radius(8)
+                                        .sense(Sense::click()),
+                                    );
+                                    if img_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    if img_resp.clicked() {
+                                        action.preview_image = Some(key.clone());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+        });
+        ui.spacing_mut().indent = old_indent;
+        action
+    }
+
+    fn delete_note_ui(&mut self, img_dir: &Path, note_id: &str) {
+        let removed = self.db.delete_note(note_id);
+        for note in removed {
+            self.collapsed_notes.remove(&note.id);
+            if self
+                .focus_note
+                .as_ref()
+                .map_or(false, |(id, _)| id == &note.id)
+            {
+                self.focus_note = None;
+            }
+            for f in note.images {
+                let p = img_dir.join(f);
+                let _ = std::fs::remove_file(&p);
+                self.textures.remove(&p.to_string_lossy().to_string());
+            }
+        }
+        self.mark_dirty();
     }
 
     /// Sideways view for a clicked link.

@@ -9,14 +9,18 @@ Built with Rust + [egui](https://github.com/emilk/egui) — a single small execu
 
 ## What it does
 
-- **Projects in three buckets** — *Projects* (grad/thesis, business, games…), *Growth* (Photoshop, reading…), *Health* (meds, gym…). Seven starter projects are created on first launch; rename, move between categories, or delete any of them.
-- **Calendar you can drag on** — Week view (one agenda row per day) and Month view. Drag any one-off task chip from one day to another to reschedule it. Repeating habits stay put.
-- **Planned day vs. deadline** — a task can be *worked on* Wednesday and *due* Friday. The planned day puts it on the calendar; the deadline is a separate, clickable badge. Tasks whose planned day has passed collect in an **Overdue** list with one-click *Today* / *Tomorrow* buttons, and tasks due on a day you didn't plan them for appear in **Due**.
-- **Repeating habits with streaks** — *Daily*, *Weekdays*, or *Weekly* on chosen days (e.g. gym Mon/Wed/Fri). Tick it off today; it comes back tomorrow. Each tick is stored per date, so streaks and history are real.
-- **Progress that keeps you going** — for every project: *this week* (done vs. planned), current *streak*, and a 14-day activity strip. The top bar shows today's done/planned across all projects.
-- **Project notes** — each project has its own notes with an editable title and body. Any `http(s)://` link in a note becomes clickable: it opens in a side panel with *Open in browser* and *Copy link*. Click a note and press **Ctrl+V** to attach a screenshot from the clipboard — the image is copied into that project's data folder (never an external path), shown as a thumbnail, and opens in a preview with *Remove image*.
-- **Capture inbox** — a small box at the top of the sidebar for whatever is in your head. Pick the project it belongs to, hit *Save* (or `Ctrl+Enter`), and it lands in that project's notes. Optionally pick *Revisit* → *Work on …* and it also becomes a task on that day. If "graduate" is on your mind, capture it and schedule it for your next free slot.
-- **Local-first and safe** — everything lives in one folder on your machine. Changes auto-save ~0.35 s after you stop editing (and on close) using an atomic write. If `db.json` is ever unreadable it is kept as `db.corrupt.json` instead of being overwritten.
+- **Customizable categories + projects** – start with *Projects*, *Growth* and *Health*, then add your own categories (`+ New category`), double-click a category name to rename it, or delete one (its projects move to the first remaining category). Seven starter projects are created on first launch; rename, move between categories (drag a project onto any category, or use the dropdown), or delete any of them.
+- **Calendar you can drag on** – *Day*, *Week* and *Month* views. Double-click any day in Week or Month to open that day in the Day view. Week view lists tasks vertically under each day in smooth scrollable sections. Mark any task done straight from its calendar chip, double-click a task for its floating details popup, or drag tasks between days.
+- **Day timeline** – an hourly grid (06:00–24:00) for real time slots. Drag tasks (from the calendar or the bottom checklist) or notes onto the grid, drag a block to move it, and drag its bottom edge to stretch the duration. Time and duration can also be set in the task popup.
+- **Task popup** – double-click any task (calendar chip, Day block, or bottom checklist row) to open a floating editor with title, description, project, planned day, deadline, repeat rule, time slot, Done/Delete, and an `X`. It closes on `X`, `Esc`, or clicking away.
+- **Nested notes + focus mode** – notes can contain sub-notes (`+ Subnote`), collapsed with the chevron. Click the maximize icon in the project panel to give the project the whole window while writing (*Back to planner* or `Esc` returns). Drag the grip on any note onto a calendar day or the Day timeline to turn it into a task with the note body as its description. Drag a task from the calendar or checklist onto the notes panel to turn it back into a note.
+- **Alt-drag to duplicate** – hold `Alt` while dragging tasks or notes: drag a task to another day/time to copy it, drop a note on the calendar to create a task while keeping the note, or drop a task on notes to create a note while keeping the task. The drag ghost shows a `Copy` badge. Project category moves are still moves.
+- **Planned day vs. deadline** – a task can be *worked on* Wednesday and *due* Friday. The planned day puts it on the calendar; the deadline is a separate, clickable badge. Tasks whose planned day has passed collect in an **Overdue** list with one-click *Today* / *Tomorrow* buttons, and tasks due on a day you didn't plan them for appear in **Due**.
+- **Repeating habits with streaks** – *Daily*, *Weekdays*, or *Weekly* on chosen days (e.g. gym Mon/Wed/Fri). Tick it off today; it comes back tomorrow. Each tick is stored per date, so streaks and history are real.
+- **Progress that keeps you going** – for every project: *this week* (done vs. planned), current *streak*, and a 14-day activity strip. The top bar shows today's done/planned across all projects.
+- **Project notes** – each project has its own nested notes with an editable title and body. Any `http(s)://` link in a note becomes clickable: it opens in a side panel with *Open in browser* and *Copy link*. Click a note and press **Ctrl+V** to attach a screenshot from the clipboard – the image is copied into that project's data folder (never an external path), shown as a thumbnail, and opens in a preview with *Remove image*.
+- **Capture inbox** – a small box at the top of the sidebar for whatever is in your head. Pick the project it belongs to, hit *Save* (or `Ctrl+Enter`), and it lands in that project's notes. Optionally pick *Revisit* → *Work on …* and it also becomes a task on that day. If "graduate" is on your mind, capture it and schedule it for your next free slot.
+- **Local-first and safe** – everything lives in one folder on your machine. Changes auto-save ~0.35 s after you stop editing (and on close) using an atomic write. If `db.json` is ever unreadable it is kept as `db.corrupt.json` instead of being overwritten.
 
 ### Why these choices
 
@@ -49,21 +53,24 @@ The code is primarily tested on Windows 10/11; it only uses cross-platform efram
 ## Using it
 
 1. **Add a task** — click a day in the calendar, type in *Add a task for …* at the bottom of the day panel, pick the project, repeat rule and (optionally) a deadline, then press `Enter` or *Add*.
-2. **Check it off** — click the checkbox in the day panel. Repeating habits get a streak toast; the first tick on a project also lights up a small dot next to the project in the sidebar.
-3. **Reschedule** — drag a chip from one day to another in Week or Month view (press `Esc` mid-drag to cancel).
-4. **Edit** — click *Edit* on a planned row to change its title, details, project, planned day, deadline or repeat rule, or to delete it.
-5. **Open a project** — click its name in the sidebar to see its notes and progress. Click the name again (or `×` / `Esc`) to close the panel.
-6. **Capture** — type into the *Capture* box, choose the destination project, and optionally click *Revisit…* to schedule a task for a day. It is saved to the project's notes; the scheduled task appears on the calendar.
+2. **Check it off** — click the checkbox in the day panel or straight on a calendar chip. Repeating habits get a streak toast; the first tick on a project also lights up a small dot next to the project in the sidebar.
+3. **Reschedule** — drag a task from a calendar chip **or from a title row in the bottom checklist** onto another day in Week/Month, or onto the Day timeline to set its time. In Week or Month, double-click a day to open it in Day view. Drag a time block in Day view to move it, or its bottom edge to resize it. Press `Esc` mid-drag to cancel.
+4. **Task details popup** — double-click a task (chip, Day block, or checklist row) to open the floating editor; close it with `X`, `Esc`, or by clicking elsewhere.
+5. **Open a project** — click its name in the sidebar to see its notes and progress. Click the maximize icon in the project panel to focus on that project; click *Back to planner* or press `Esc` to return. Click the name again (or `×` / `Esc`) to close the panel.
+6. **Nest notes + convert both ways** — click *+ Subnote* on any note to nest it. Drag a note's grip onto a calendar day or the Day timeline to turn it into a task (its body becomes the task description). Drag a task onto the notes panel to turn it into a note. Hold `Alt` while dropping to copy instead of move.
+7. **Manage categories** — click *+ New category* at the bottom of the sidebar, double-click a category name to rename it, click its `×` twice to delete it, and drag projects between categories. Categories are stored in `db.json`; older databases migrate automatically.
+8. **Capture** — type into the *Capture* box, choose the destination project, and optionally click *Revisit…* to schedule a task for a day. It is saved to the project's notes; the scheduled task appears on the calendar.
 
 ### Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| `←` `→` / `↑` `↓` | Move the selected day by one day / one week (when not typing) |
+| `←` `→` / `↑` `↓` | Move the selected day by one day / one week (or one day in Day view) when not typing |
 | `Enter` | Submit the new-task field |
 | `Ctrl+Enter` | Save the capture box |
 | `Ctrl+V` | With an image on the clipboard: attach it to the focused note (or a new *Screenshot* note) of the open project |
-| `Esc` | Close the date picker, image preview, link view, editor, drag, or the project panel |
+| `Esc` | Close the date picker, image preview, link view, task popup, drag, focus mode, or the project panel |
+| `Alt` + drag | Duplicate tasks or notes instead of moving them (tasks ↔ calendar, task ↔ note, note → task) |
 
 ## Where your data lives
 
@@ -73,7 +80,7 @@ The code is primarily tested on Windows 10/11; it only uses cross-platform efram
 | macOS | `~/Library/Application Support/Trellis/` |
 | Linux | `~/.local/share/Trellis/` |
 
-`db.json` is a plain, readable JSON file with your projects, tasks and notes. Back up that folder and you've backed up everything.
+`db.json` is a plain, readable JSON file with your categories, projects, tasks and notes. Old v1 databases (fixed category names) are migrated automatically on load. Back up that folder and you've backed up everything.
 
 Set `TRELLIS_DATA_DIR=/some/folder` to use a different data folder (handy for testing or a portable setup on a USB stick).
 
@@ -96,10 +103,11 @@ Source layout:
 
 - `src/model.rs` — data types, scheduling rules, streaks, progress, capture, persistence, unit tests
 - `src/main.rs` — app state, top bar, layout, save logic
-- `src/calendar.rs` — week agenda + month grid + chips
-- `src/day.rs` — selected-day checklist, inline editor, add-task form
-- `src/sidebar.rs` — capture card + project list
-- `src/notes.rs` — notes, link view, screenshot paste + preview
+- `src/calendar.rs` – scrollable vertical week agenda + month grid + chips + double-click-to-day
+- `src/day_view.rs` – Day timeline: time blocks, drag to move / resize, time snapping, Alt-copy
+- `src/day.rs` – selected-day checklist, draggable task rows, floating task popup, add-task form
+- `src/sidebar.rs` — capture card + customizable categories + project list
+- `src/notes.rs` – nested notes, link view, screenshot paste + preview, project focus mode
 - `src/overlay.rs` — date picker, drag ghost/drop, toasts, keyboard shortcuts
 - `src/widgets.rs`, `src/theme.rs` — hand-drawn widgets and the dark palette
 
