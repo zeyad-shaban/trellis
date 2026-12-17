@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" width="112" alt="Trellis icon"></p>
+
 # Trellis
 
 A calm, local-only desktop planner for when too many projects are floating around at once.

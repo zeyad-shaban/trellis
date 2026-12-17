@@ -121,6 +121,9 @@ pub struct TrellisApp {
     // overlays
     pub date_pick: Option<DatePick>,
     pub toast: Option<(String, f64)>,
+
+    // branding
+    pub logo: Option<egui::TextureHandle>,
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +213,7 @@ pub fn texture_for(
 // ---------------------------------------------------------------------------
 
 impl TrellisApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let data_dir = std::env::var_os("TRELLIS_DATA_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -232,6 +235,12 @@ impl TrellisApp {
         } else {
             None
         };
+
+        let logo = app_icon_rgba().map(|(w, h, rgba)| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            cc.egui_ctx
+                .load_texture("trellis_logo", image, egui::TextureOptions::LINEAR)
+        });
 
         Self {
             db,
@@ -272,6 +281,8 @@ impl TrellisApp {
 
             date_pick: None,
             toast: None,
+
+            logo,
         }
     }
 
@@ -519,25 +530,38 @@ impl TrellisApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
-            // Little trellis mark: three stems on a frame.
-            let (logo, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-            ui.painter().rect_filled(
-                logo,
-                CornerRadius::same(6),
-                mix(CARD_HI, ACCENT, 0.35),
-            );
-            let base = logo.bottom() - 5.0;
-            for (i, h) in [7.0_f32, 12.0, 9.0].iter().enumerate() {
-                let x = logo.left() + 6.0 + i as f32 * 5.0;
+            // App icon (the same PNG the window / executable icon uses).
+            let (logo, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+            if let Some(tex) = &self.logo {
+                ui.painter().image(
+                    tex.id(),
+                    logo,
+                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                // Fallback: little trellis mark drawn by hand.
+                ui.painter().rect_filled(
+                    logo,
+                    CornerRadius::same(6),
+                    mix(CARD_HI, ACCENT, 0.35),
+                );
+                let base = logo.bottom() - 6.0;
+                for (i, h) in [8.0_f32, 14.0, 10.0].iter().enumerate() {
+                    let x = logo.left() + 7.0 + i as f32 * 6.0;
+                    ui.painter().line_segment(
+                        [pos2(x, base), pos2(x, base - h)],
+                        Stroke::new(2.0, Color32::from_rgb(0xf3, 0xf6, 0xfc)),
+                    );
+                }
                 ui.painter().line_segment(
-                    [pos2(x, base), pos2(x, base - h)],
-                    Stroke::new(1.8, Color32::from_rgb(0xf3, 0xf6, 0xfc)),
+                    [
+                        pos2(logo.left() + 5.0, logo.top() + 9.0),
+                        pos2(logo.right() - 5.0, logo.top() + 9.0),
+                    ],
+                    Stroke::new(1.6, Color32::from_rgb(0xf3, 0xf6, 0xfc)),
                 );
             }
-            ui.painter().line_segment(
-                [pos2(logo.left() + 4.0, logo.top() + 8.0), pos2(logo.right() - 4.0, logo.top() + 8.0)],
-                Stroke::new(1.4, Color32::from_rgb(0xf3, 0xf6, 0xfc)),
-            );
 
             ui.add_space(2.0);
             ui.label(RichText::new("Trellis").size(17.0).strong().color(TEXT));
@@ -769,12 +793,29 @@ fn debug_screenshot(ctx: &egui::Context) {
     ctx.request_repaint_after(StdDuration::from_millis(40));
 }
 
+/// The app icon as RGBA pixels + size (window icon, taskbar icon, in-app logo).
+fn app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
+}
+
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 780.0])
+        .with_min_inner_size([1024.0, 660.0])
+        .with_title("Trellis");
+    if let Some((width, height, rgba)) = app_icon_rgba() {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width,
+            height,
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 780.0])
-            .with_min_inner_size([1024.0, 660.0])
-            .with_title("Trellis"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

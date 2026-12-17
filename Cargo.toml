@@ -1,6 +1,6 @@
 [package]
 name = "trellis"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A calm, local-only desktop planner: projects, calendar, habits and notes."
 license = "MIT"
@@ -22,3 +22,6 @@ webbrowser = "1.2.8"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+winresource = "0.1.34"
