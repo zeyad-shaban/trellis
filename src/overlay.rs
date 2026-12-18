@@ -952,6 +952,7 @@ impl TrellisApp {
             || self.project_drag.is_some()
             || self.category_drag.is_some()
             || self.time_drag.is_some()
+            || self.slot_select.is_some()
         {
             return; // a drag handles its own Esc
         }
@@ -960,8 +961,14 @@ impl TrellisApp {
         }
         let overlay_open = self.date_pick.is_some()
             || self.preview_image.is_some()
-            || self.task_popup.is_some();
+            || self.task_popup.is_some()
+            || self.new_slot_popup.is_some();
         if overlay_open {
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Num0)) {
+            self.calendar_zoom = 1.0;
+            self.zoom_hud_until = now_time(ctx) + 1.0;
             return;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {

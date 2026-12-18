@@ -71,12 +71,33 @@ pub struct CategoryDrag {
     pub color: Color32,
 }
 
-/// Floating task details popup (opened by double-clicking a task).
+/// Floating task details popup (opened by clicking a task).
 #[derive(Clone)]
 pub struct TaskPopup {
     pub task: Id,
     pub pos: Pos2,
     pub opened: f64,
+}
+
+/// Drag-selecting an empty area of the Day timeline to create a task in that slot.
+#[derive(Clone)]
+pub struct SlotSelect {
+    pub day: NaiveDate,
+    pub anchor_min: u16,
+    pub current_min: u16,
+}
+
+/// Small composer opened after drag-selecting a slot on the Day timeline.
+#[derive(Clone)]
+pub struct NewSlotPopup {
+    pub day: NaiveDate,
+    pub start_min: u16,
+    pub end_min: u16,
+    pub title: String,
+    pub project: Option<Id>,
+    pub pos: Pos2,
+    pub opened: f64,
+    pub focus_title: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +173,10 @@ pub struct TrellisApp {
     pub last_project: Option<Id>,
     pub day_h: Option<f32>,
     pub week_scroll_anchor: bool,
+    /// Calendar zoom factor (1.0 = default). Ctrl+scroll over the calendar changes it.
+    pub calendar_zoom: f32,
+    /// Time until which the transient zoom HUD stays visible after the last zoom action.
+    pub zoom_hud_until: f64,
 
     // calendar drag & drop
     pub drag: Option<DragState>,
@@ -171,6 +196,7 @@ pub struct TrellisApp {
     pub undo_stack: Vec<DeleteUndo>,
     pub time_drag: Option<TimeDrag>,
     pub day_timeline: Option<DayTimeline>,
+    pub slot_select: Option<SlotSelect>,
 
     // add-task form
     pub new_title: String,
@@ -182,6 +208,7 @@ pub struct TrellisApp {
 
     // floating task details popup
     pub task_popup: Option<TaskPopup>,
+    pub new_slot_popup: Option<NewSlotPopup>,
 
     // quick capture
     pub capture_text: String,
@@ -347,6 +374,8 @@ impl TrellisApp {
             capture_project: demo_project,
             day_h: None,
             week_scroll_anchor: true,
+            calendar_zoom: 1.0,
+            zoom_hud_until: 0.0,
 
             drag: None,
             day_rects: Vec::new(),
@@ -365,6 +394,7 @@ impl TrellisApp {
             undo_stack: Vec::new(),
             time_drag: None,
             day_timeline: None,
+            slot_select: None,
 
             new_title: String::new(),
             new_repeat: Repeat::None,
@@ -374,6 +404,7 @@ impl TrellisApp {
             focus_project_task_input: false,
 
             task_popup: None,
+            new_slot_popup: None,
 
             capture_text: String::new(),
             capture_date: None,
@@ -480,7 +511,10 @@ impl TrellisApp {
             .collect()
     }
 
-    pub fn chip_info(row: &RowData, today: NaiveDate) -> ChipInfo {
+    /// Chip metadata. Week view has room for "09:00 - 1h 30m - due Sat 19";
+    /// Month cells are narrow, so they show a compact duration tag ("1h30")
+    /// when a task has a time slot (the cell's amber dot still marks deadlines).
+    pub fn chip_info_for(row: &RowData, today: NaiveDate, week_view: bool) -> ChipInfo {
         let deadline = if row.repeating {
             None
         } else {
@@ -497,12 +531,32 @@ impl TrellisApp {
                 (format!("due {}", short_date(d)), color)
             })
         };
-        let time = row.time.map(|t| format_time(t));
-        let tag = match (time, deadline) {
-            (Some(t), Some((d, c))) => Some((format!("{t} · {d}"), c)),
-            (None, Some(d)) => Some(d),
-            (Some(t), None) => Some((t, FAINT)),
-            (None, None) => None,
+        let timing = if row.time.is_some() {
+            if week_view {
+                Some(format!(
+                    "{}\u{00b7} {}",
+                    format_time(row.time.unwrap_or(0)),
+                    format_duration(row.duration_min)
+                ))
+            } else {
+                Some(format_duration_compact(row.duration_min))
+            }
+        } else {
+            None
+        };
+        let tag = if week_view {
+            match (timing, deadline) {
+                (Some(t), Some((d, c))) => Some((format!("{t} \u{00b7} {d}"), c)),
+                (Some(t), None) => Some((t, MUTED)),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            }
+        } else {
+            match (timing, deadline) {
+                (Some(t), _) => Some((t, MUTED)),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            }
         };
         ChipInfo {
             title: row.title.clone(),
@@ -694,6 +748,7 @@ impl eframe::App for TrellisApp {
         }
 
         self.task_popup_ui(&ctx);
+        self.new_slot_popup_ui(&ctx);
         self.date_picker_popup(&ctx);
         self.preview_modal(&ctx);
         self.handle_note_drag(&ctx);
@@ -930,6 +985,33 @@ impl TrellisApp {
 
         self.day_rects.clear();
         self.day_panel_rect = Some((self.anchor, dp_rect));
+
+        // Ctrl+scroll / pinch over the calendar zooms the current view.
+        let ctx = ui.ctx().clone();
+        if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
+            if cal_rect.contains(ptr)
+                && self.drag.is_none()
+                && self.time_drag.is_none()
+                && self.slot_select.is_none()
+                && self.note_drag.is_none()
+                && self.project_drag.is_none()
+                && self.category_drag.is_none()
+            {
+                let zoom = ctx.input(|i| i.zoom_delta());
+                if (zoom - 1.0).abs() > 0.001 {
+                    let mut next = (self.calendar_zoom * zoom).clamp(0.6, 2.0);
+                    // Snap close to default so it's easy to land on 100% again.
+                    if (next - 1.0).abs() < 0.035 {
+                        next = 1.0;
+                    }
+                    if (next - self.calendar_zoom).abs() > 0.0001 {
+                        self.calendar_zoom = next;
+                        self.zoom_hud_until = now_time(&ctx) + 1.0;
+                    }
+                }
+            }
+        }
+
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(cal_rect)
@@ -943,6 +1025,7 @@ impl TrellisApp {
                 }
             },
         );
+        self.calendar_zoom_hud(&ctx, cal_rect);
 
         // Splitter handle
         let sp_resp = ui.interact(sp_rect, ui.scope_id().with("splitter"), Sense::drag());

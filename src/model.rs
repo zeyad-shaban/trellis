@@ -22,6 +22,34 @@ pub fn format_time(minutes: u16) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
+/// Human duration for an allocated time slot, e.g. "45m", "1h", "1h 30m".
+pub fn format_duration(minutes: u16) -> String {
+    let m = minutes.max(1);
+    let h = m / 60;
+    let rem = m % 60;
+    if h == 0 {
+        format!("{rem}m")
+    } else if rem == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h {rem}m")
+    }
+}
+
+/// Narrow version for month chips, e.g. "30m", "1h", "1h30".
+pub fn format_duration_compact(minutes: u16) -> String {
+    let m = minutes.max(1);
+    let h = m / 60;
+    let rem = m % 60;
+    if h == 0 {
+        format!("{rem}m")
+    } else if rem == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h{rem:02}")
+    }
+}
+
 /// Snap a minute value to `step` minutes, clamped to one day.
 pub fn snap_minutes(minutes: f32, step: u16) -> u16 {
     let step = step.max(1) as f32;
@@ -1694,6 +1722,12 @@ mod tests {
     #[test]
     fn time_helpers_format_and_snap() {
         assert_eq!(format_time(0), "00:00");
+        assert_eq!(format_duration(15), "15m");
+        assert_eq!(format_duration(45), "45m");
+        assert_eq!(format_duration(60), "1h");
+        assert_eq!(format_duration(90), "1h 30m");
+        assert_eq!(format_duration_compact(90), "1h30");
+        assert_eq!(format_duration_compact(30), "30m");
         assert_eq!(format_time(9 * 60 + 30), "09:30");
         assert_eq!(format_time(24 * 60), "24:00");
         assert_eq!(snap_minutes(367.0, 15), 360);

@@ -107,17 +107,7 @@ pub fn weekday_toggles(ui: &mut Ui, days: &mut [bool; 7], color: Color32) -> boo
 }
 
 fn duration_label(minutes: u16) -> String {
-    if minutes >= 60 {
-        let h = minutes / 60;
-        let m = minutes % 60;
-        if m == 0 {
-            format!("{h}h")
-        } else {
-            format!("{h}h {m}m")
-        }
-    } else {
-        format!("{minutes}m")
-    }
+    format_duration(minutes)
 }
 
 fn task_title_resp(
@@ -353,7 +343,7 @@ impl TrellisApp {
                         // Time slot + duration
                         ui.add_space(4.0);
                         let cur_time = self.db.tasks[idx].time;
-                        let cur_dur = self.db.tasks[idx].duration_min.max(30);
+                        let cur_dur = self.db.tasks[idx].duration_min.max(15);
                         let mut new_time = cur_time;
                         let mut new_dur = cur_dur;
                         ui.horizontal_wrapped(|ui| {
@@ -404,7 +394,7 @@ impl TrellisApp {
                                     .width(74.0)
                                     .show_ui(ui, |ui| {
                                         let mut opts: Vec<u16> = vec![
-                                            30, 45, 60, 75, 90, 105, 120, 150, 180, 240,
+                                            15, 30, 45, 60, 75, 90, 105, 120, 150, 180, 240,
                                         ];
                                         if !opts.contains(&cur_dur) {
                                             opts.push(cur_dur);
@@ -432,7 +422,7 @@ impl TrellisApp {
                         if new_time != cur_time || (new_time.is_some() && new_dur != cur_dur) {
                             self.db.tasks[idx].time = new_time;
                             if new_time.is_some() {
-                                self.db.tasks[idx].duration_min = new_dur.max(30);
+                                self.db.tasks[idx].duration_min = new_dur.max(15);
                             }
                             self.mark_dirty();
                         }
@@ -584,11 +574,15 @@ impl TrellisApp {
                                     Some(row.start.unwrap_or(today)),
                                 ));
                             }
-                            if title_resp.double_clicked() {
+                            if title_resp.clicked() {
                                 pending_popup = Some((
                                     row.id.clone(),
                                     title_resp.rect.left_bottom() + vec2(0.0, 6.0),
                                 ));
+                            }
+                            if row.time.is_some() {
+                                tag(ui, &format_duration(row.duration_min), MUTED, false)
+                                    .on_hover_text("Allocated time");
                             }
                             if let Some(s) = row.start {
                                 tag(ui, &format!("was {}", short_date(s)), FAINT, false);
@@ -643,7 +637,7 @@ impl TrellisApp {
                                     Some(row.start.unwrap_or(day)),
                                 ));
                             }
-                            if title_resp.double_clicked() {
+                            if title_resp.clicked() {
                                 pending_popup = Some((
                                     row.id.clone(),
                                     title_resp.rect.left_bottom() + vec2(0.0, 6.0),
@@ -652,6 +646,10 @@ impl TrellisApp {
                             let (d, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                             ui.painter().circle_filled(d.center(), 3.0, row.color);
                             text_trunc(ui, &row.project_name, 11.5, FAINT, 80.0, false);
+                            if row.time.is_some() {
+                                tag(ui, &format_duration(row.duration_min), MUTED, false)
+                                    .on_hover_text("Allocated time");
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(s) = row.start {
                                     ui.label(
@@ -721,7 +719,7 @@ impl TrellisApp {
                                 }),
                             ));
                         }
-                        if title_resp.double_clicked() {
+                        if title_resp.clicked() {
                             pending_popup = Some((
                                 row.id.clone(),
                                 title_resp.rect.left_bottom() + vec2(0.0, 6.0),
@@ -730,6 +728,10 @@ impl TrellisApp {
                         let (d, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(d.center(), 3.0, row.color);
                         text_trunc(ui, &row.project_name, 11.5, FAINT, 86.0, false);
+                        if row.time.is_some() {
+                            tag(ui, &format_duration(row.duration_min), MUTED, false)
+                                .on_hover_text("Allocated time");
+                        }
                         if row.repeating {
                             tag(ui, &row.repeat_label, PURPLE, false);
                         }

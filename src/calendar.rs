@@ -9,8 +9,8 @@ use crate::TrellisApp;
 use crate::ViewMode;
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin,
+    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 
 impl TrellisApp {
@@ -64,10 +64,10 @@ impl TrellisApp {
                     }
 
                     let rows = self.rows_for_day(day);
-                    const CHIP_H: f32 = 22.0;
-                    const GAP_Y: f32 = 3.0;
+                    let chip_h = (22.0 * self.calendar_zoom).clamp(16.0, 44.0);
+                    let gap_y = (3.0 * self.calendar_zoom).clamp(2.0, 6.0);
                     let section_h =
-                        (rows.len() as f32 * (CHIP_H + GAP_Y) + 12.0).max(52.0);
+                        (rows.len() as f32 * (chip_h + gap_y) + 12.0).max(52.0);
                     let width = ui.available_width().max(200.0);
                     let (rect, cell_resp) =
                         ui.allocate_exact_size(vec2(width, section_h), Sense::click());
@@ -175,9 +175,8 @@ impl TrellisApp {
                         }
                     } else {
                         let mut drag_start: Option<Id> = None;
-                        let mut chip_clicked: Option<Id> = None;
+                        let mut chip_click: Option<(Id, Rect)> = None;
                         let mut chip_toggled: Option<Id> = None;
-                        let mut chip_double: Option<(Id, Rect)> = None;
                         let parent_clip = ui.clip_rect();
                         ui.scope_builder(
                             UiBuilder::new()
@@ -187,15 +186,15 @@ impl TrellisApp {
                                 ui.set_clip_rect(
                                     parent_clip.intersect(visible_rect).intersect(chips_rect),
                                 );
-                                ui.spacing_mut().item_spacing = vec2(0.0, GAP_Y);
+                                ui.spacing_mut().item_spacing = vec2(0.0, gap_y);
                                 for row in &rows {
-                                    let info = Self::chip_info(row, today);
+                                    let info = Self::chip_info_for(row, today, true);
                                     let cr = chip(
                                         ui,
                                         &info,
                                         Some(chips_rect.width()),
                                         chips_rect.width(),
-                                        CHIP_H,
+                                        chip_h,
                                     );
                                     if visible_rect.is_positive() {
                                         self.week_chip_rects.push((
@@ -206,11 +205,8 @@ impl TrellisApp {
                                     }
                                     if cr.toggled {
                                         chip_toggled = Some(row.id.clone());
-                                    } else if cr.response.double_clicked() {
-                                        chip_double =
-                                            Some((row.id.clone(), cr.response.rect));
                                     } else if cr.response.clicked() {
-                                        chip_clicked = Some(row.id.clone());
+                                        chip_click = Some((row.id.clone(), cr.response.rect));
                                     }
                                     if cr.response.drag_started() {
                                         drag_start = Some(row.id.clone());
@@ -225,11 +221,9 @@ impl TrellisApp {
                             pending_toggle = Some((id, day));
                             chip_used = true;
                         }
-                        if let Some((id, crect)) = chip_double {
+                        if let Some((id, crect)) = chip_click {
                             pending_popup =
                                 Some((id, crect.left_bottom() + vec2(0.0, 6.0)));
-                            chip_used = true;
-                        } else if chip_clicked.is_some() {
                             chip_used = true;
                         }
                     }
@@ -420,8 +414,8 @@ impl TrellisApp {
                 pos2(cell.left() + 4.0, cell.top() + 26.0),
                 pos2(cell.right() - 4.0, cell.bottom() - 4.0),
             );
-            let chip_h = 19.0;
-            let chip_gap = 3.0;
+            let chip_h = (19.0 * self.calendar_zoom).clamp(14.0, 34.0);
+            let chip_gap = (3.0 * self.calendar_zoom).clamp(2.0, 5.0);
             let max_chips = (((chips_rect.height() + chip_gap) / (chip_h + chip_gap))
                 .floor())
             .max(0.0) as usize;
@@ -435,9 +429,8 @@ impl TrellisApp {
                 };
                 let more = rows.len() - show_n.min(rows.len());
                 let mut drag_start: Option<Id> = None;
-                let mut chip_clicked: Option<Id> = None;
+                let mut chip_click: Option<(Id, Rect)> = None;
                 let mut chip_toggled: Option<Id> = None;
-                let mut chip_double: Option<(Id, Rect)> = None;
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(chips_rect)
@@ -446,7 +439,7 @@ impl TrellisApp {
                         ui.set_clip_rect(cell.intersect(chips_rect));
                         ui.spacing_mut().item_spacing = vec2(0.0, chip_gap);
                         for row in rows.iter().take(show_n) {
-                            let info = Self::chip_info(row, today);
+                            let info = Self::chip_info_for(row, today, false);
                             let cr = chip(
                                 ui,
                                 &info,
@@ -456,10 +449,8 @@ impl TrellisApp {
                             );
                             if cr.toggled {
                                 chip_toggled = Some(row.id.clone());
-                            } else if cr.response.double_clicked() {
-                                chip_double = Some((row.id.clone(), cr.response.rect));
                             } else if cr.response.clicked() {
-                                chip_clicked = Some(row.id.clone());
+                                chip_click = Some((row.id.clone(), cr.response.rect));
                             }
                             if cr.response.drag_started() {
                                 drag_start = Some(row.id.clone());
@@ -492,10 +483,8 @@ impl TrellisApp {
                     pending_toggle = Some((id, day));
                     chip_used = true;
                 }
-                if let Some((id, crect)) = chip_double {
+                if let Some((id, crect)) = chip_click {
                     pending_popup = Some((id, crect.left_bottom() + vec2(0.0, 6.0)));
-                    chip_used = true;
-                } else if chip_clicked.is_some() {
                     chip_used = true;
                 }
             }
@@ -529,4 +518,97 @@ impl TrellisApp {
             self.open_task_popup(&id, pos, &ctx);
         }
     }
+
+    /// Small transient zoom HUD: appears while zooming, then fades away.
+    pub fn calendar_zoom_hud(&mut self, ctx: &egui::Context, area: Rect) {
+        let now = crate::now_time(ctx);
+        let visible_target = now < self.zoom_hud_until;
+        let t = ctx.animate_bool_with_time(
+            egui::Id::unique("calendar_zoom_hud_vis"),
+            visible_target,
+            0.18,
+        );
+        if visible_target || t > 0.01 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if t <= 0.01 || area.width() < 150.0 || area.height() < 130.0 {
+            return;
+        }
+        let mut zoom = self.calendar_zoom;
+        let mut changed = false;
+        let pos = pos2(area.right() - 88.0, area.top() + 46.0);
+        egui::Area::new(egui::Id::unique("calendar_zoom_hud"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_opacity(t);
+                Frame::NONE
+                    .fill(mix(CARD, Color32::BLACK, 0.10))
+                    .corner_radius(11)
+                    .inner_margin(Margin::symmetric(7, 7))
+                    .stroke(Stroke::new(1.0, BORDER_HI))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 5],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(85),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(68.0);
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            ui.label(RichText::new("ZOOM").size(9.0).strong().color(FAINT));
+                            if text_button(ui, "+", MUTED, 16.0)
+                                .on_hover_text("Zoom in (Ctrl+scroll)")
+                                .clicked()
+                            {
+                                let mut next = (zoom * 1.15).min(2.0);
+                                if (next - 1.0).abs() < 0.035 {
+                                    next = 1.0;
+                                }
+                                zoom = next;
+                                changed = true;
+                            }
+                            let pct = (zoom * 100.0).round() as i32;
+                            let c = if (zoom - 1.0).abs() < 0.005 { MUTED } else { ACCENT };
+                            ui.label(
+                                RichText::new(format!("{pct}%"))
+                                    .size(16.0)
+                                    .strong()
+                                    .color(c),
+                            );
+                            if text_button(ui, "-", MUTED, 16.0)
+                                .on_hover_text("Zoom out (Ctrl+scroll)")
+                                .clicked()
+                            {
+                                let mut next = (zoom / 1.15).max(0.6);
+                                if (next - 1.0).abs() < 0.035 {
+                                    next = 1.0;
+                                }
+                                zoom = next;
+                                changed = true;
+                            }
+                            ui.add_space(3.0);
+                            if soft_button(ui, "Reset 100%", if zoom != 1.0 { TEXT } else { FAINT })
+                                .on_hover_text("Back to default zoom (Ctrl+0)")
+                                .clicked()
+                            {
+                                zoom = 1.0;
+                                changed = true;
+                            }
+                            ui.label(
+                                RichText::new("Ctrl+0 resets")
+                                    .size(8.5)
+                                    .color(FAINT),
+                            );
+                        });
+                    });
+            });
+        if changed {
+            self.calendar_zoom = zoom;
+            self.zoom_hud_until = now + 1.0;
+            ctx.request_repaint();
+        }
+    }
+
 }

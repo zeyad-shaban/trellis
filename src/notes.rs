@@ -433,12 +433,17 @@ impl TrellisApp {
                             if check_box(ui, row.done, row.color, 16.0).clicked() {
                                 pending_toggle = Some(row.id.clone());
                             }
-                            let status = match (row.start, row.time) {
+                            let when = match (row.start, row.time) {
                                 (Some(d), Some(t)) => {
                                     format!("{} {}", short_date(d), format_time(t))
                                 }
                                 (Some(d), None) => short_date(d),
                                 (None, _) => "Unscheduled".into(),
+                            };
+                            let status = if row.time.is_some() {
+                                format!("{when} \u{00b7} {}", format_duration(row.duration_min))
+                            } else {
+                                when
                             };
                             let status_color = if row.start.is_none() {
                                 ACCENT
@@ -456,7 +461,7 @@ impl TrellisApp {
                                 &status,
                                 FontId::new(11.0, FontFamily::Proportional),
                             ) + 4.0)
-                                .clamp(44.0, 128.0);
+                                .clamp(44.0, 156.0);
                             let title_w = (ui.available_width() - status_w - 10.0).max(40.0);
                             let title_resp = text_trunc_drag(
                                 ui,
@@ -469,7 +474,7 @@ impl TrellisApp {
                             if title_resp.drag_started() {
                                 pending_drag = Some(row.id.clone());
                             }
-                            if title_resp.double_clicked() {
+                            if title_resp.clicked() {
                                 pending_popup = Some((
                                     row.id.clone(),
                                     title_resp.rect.left_bottom() + vec2(0.0, 6.0),
