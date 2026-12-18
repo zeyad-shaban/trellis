@@ -382,7 +382,7 @@ impl TrellisApp {
                             );
                         }
                         if resp.dragged() {
-                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                            ui.ctx().set_cursor_icon(CursorIcon::Default);
                         } else if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
@@ -539,7 +539,7 @@ impl TrellisApp {
             max_w,
         );
         if hot {
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            ui.ctx().set_cursor_icon(CursorIcon::Default);
         }
         let _ = trash_resp
             .on_hover_text("Drop a project, task, or note here to delete it. Press Ctrl+Z to undo.");

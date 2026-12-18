@@ -304,7 +304,7 @@ impl TrellisApp {
                         ui.ctx().set_cursor_icon(if over_handle {
                             CursorIcon::ResizeVertical
                         } else {
-                            CursorIcon::Grab
+                            CursorIcon::Default
                         });
                     }
                     if resp.clicked() {

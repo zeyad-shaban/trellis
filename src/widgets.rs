@@ -87,10 +87,8 @@ pub fn text_trunc_drag(
             Stroke::new(1.0, alpha(color, 170)),
         );
     }
-    if resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    } else if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    if resp.dragged() || resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
     }
     resp
 }
@@ -323,10 +321,8 @@ pub fn drag_grip(ui: &mut Ui) -> Response {
             ui.painter().circle_filled(pos2(c.x + dx, c.y + dy), 1.15, col);
         }
     }
-    if resp.dragged() {
-        ctx.set_cursor_icon(CursorIcon::Grabbing);
-    } else if resp.hovered() {
-        ctx.set_cursor_icon(CursorIcon::Grab);
+    if resp.dragged() || resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::Default);
     }
     resp
 }
@@ -580,7 +576,7 @@ pub fn chip(
 
     if resp.hovered() {
         ctx.set_cursor_icon(if info.draggable && resp.dragged() {
-            CursorIcon::Grabbing
+            CursorIcon::Default
         } else {
             CursorIcon::PointingHand
         });
