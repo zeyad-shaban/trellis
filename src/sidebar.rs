@@ -196,9 +196,12 @@ impl TrellisApp {
         self.category_rects.clear();
 
         let cats = self.db.categories.clone();
+        const TRASH_H: f32 = 46.0;
+        let scroll_h = (ui.available_height() - TRASH_H - 6.0).max(80.0);
 
         egui::ScrollArea::vertical()
             .id_salt("sidebar_scroll")
+            .max_height(scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -468,6 +471,66 @@ impl TrellisApp {
                     .color(FAINT),
                 );
             });
+
+        // Fixed drag-to-delete zone at the bottom of the sidebar.
+        ui.add_space(6.0);
+        let zone_w = ui.available_width().max(80.0);
+        let zone_h = TRASH_H.min(ui.available_height().max(34.0));
+        let (trash_rect, trash_resp) =
+            ui.allocate_exact_size(vec2(zone_w, zone_h), Sense::hover());
+        self.trash_rect = Some(trash_rect);
+        let dragging = self.drag.is_some()
+            || self.note_drag.is_some()
+            || self.project_drag.is_some()
+            || self.time_drag.is_some();
+        let pointer = ui.ctx().input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let hot = dragging && pointer.map_or(false, |p| trash_rect.contains(p));
+        let hot_t = ui
+            .ctx()
+            .animate_bool_with_time(trash_resp.id.with("hot"), hot, 0.1);
+        let bg = mix(CARD, RED, 0.22 * hot_t);
+        let stroke_col = mix(BORDER, RED, hot_t);
+        ui.painter()
+            .rect_filled(trash_rect, CornerRadius::same(10), bg);
+        ui.painter().rect_stroke(
+            trash_rect,
+            CornerRadius::same(10),
+            Stroke::new(if hot_t > 0.5 { 1.6 } else { 1.0 }, stroke_col),
+            StrokeKind::Inside,
+        );
+        paint_trash_can(
+            ui.painter(),
+            pos2(trash_rect.left() + 22.0, trash_rect.center().y),
+            18.0,
+            mix(MUTED, RED, hot_t.max(0.25)),
+        );
+        let tx = trash_rect.left() + 38.0;
+        let max_w = (trash_rect.right() - tx - 8.0).max(40.0);
+        text_at(
+            ui,
+            "Drag here to delete",
+            pos2(tx, trash_rect.center().y - 15.0),
+            11.8,
+            mix(MUTED, Color32::from_rgb(0xff, 0xd6, 0xdc), hot_t),
+            max_w,
+        );
+        text_at(
+            ui,
+            "Ctrl+Z to undo",
+            pos2(tx, trash_rect.center().y + 3.0),
+            10.5,
+            mix(FAINT, alpha(RED, 210), hot_t),
+            max_w,
+        );
+        if hot {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        let _ = trash_resp
+            .on_hover_text("Drop a project, task, or note here to delete it. Press Ctrl+Z to undo.");
 
         if let Some((id, name)) = start_rename {
             self.renaming_category = Some(id);

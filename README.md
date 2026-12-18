@@ -15,6 +15,7 @@ Built with Rust + [egui](https://github.com/emilk/egui) — a single small execu
 - **Task popup** – double-click any task (calendar chip, Day block, or bottom checklist row) to open a floating editor with title, description, project, planned day, deadline, repeat rule, time slot, Done/Delete, and an `X`. It closes on `X`, `Esc`, or clicking away.
 - **Nested notes + focus mode** – notes can contain sub-notes (`+ Subnote`), collapsed with the chevron. Click the maximize icon in the project panel to give the project the whole window while writing (*Back to planner* or `Esc` returns). Drag the grip on any note onto a calendar day or the Day timeline to turn it into a task with the note body as its description. Drag a task from the calendar or checklist onto the notes panel to turn it back into a note.
 - **Alt-drag to duplicate** – hold `Alt` while dragging tasks or notes: drag a task to another day/time to copy it, drop a note on the calendar to create a task while keeping the note, or drop a task on notes to create a note while keeping the task. The drag ghost shows a `Copy` badge. Project category moves are still moves.
+- **Drag to trash + Ctrl+Z undo** – drag any project, task (calendar chip, Day block, or bottom checklist row), or note onto the trash zone at the bottom of the sidebar to delete it. Press `Ctrl+Z` to restore the last deleted item (multiple deletes can be undone in order).
 - **Planned day vs. deadline** – a task can be *worked on* Wednesday and *due* Friday. The planned day puts it on the calendar; the deadline is a separate, clickable badge. Tasks whose planned day has passed collect in an **Overdue** list with one-click *Today* / *Tomorrow* buttons, and tasks due on a day you didn't plan them for appear in **Due**.
 - **Repeating habits with streaks** – *Daily*, *Weekdays*, or *Weekly* on chosen days (e.g. gym Mon/Wed/Fri). Tick it off today; it comes back tomorrow. Each tick is stored per date, so streaks and history are real.
 - **Progress that keeps you going** – for every project: *this week* (done vs. planned), current *streak*, and a 14-day activity strip. The top bar shows today's done/planned across all projects.
@@ -59,7 +60,8 @@ The code is primarily tested on Windows 10/11; it only uses cross-platform efram
 5. **Open a project** — click its name in the sidebar to see its notes and progress. Click the maximize icon in the project panel to focus on that project; click *Back to planner* or press `Esc` to return. Click the name again (or `×` / `Esc`) to close the panel.
 6. **Nest notes + convert both ways** — click *+ Subnote* on any note to nest it. Drag a note's grip onto a calendar day or the Day timeline to turn it into a task (its body becomes the task description). Drag a task onto the notes panel to turn it into a note. Hold `Alt` while dropping to copy instead of move.
 7. **Manage categories** — click *+ New category* at the bottom of the sidebar, double-click a category name to rename it, click its `×` twice to delete it, and drag projects between categories. Categories are stored in `db.json`; older databases migrate automatically.
-8. **Capture** — type into the *Capture* box, choose the destination project, and optionally click *Revisit…* to schedule a task for a day. It is saved to the project's notes; the scheduled task appears on the calendar.
+8. **Delete with undo** — drag a project (sidebar), task (calendar chip, Day block, or checklist row), or note onto **Drag here to delete** at the bottom of the sidebar. Press `Ctrl+Z` to restore it.
+9. **Capture** — type into the *Capture* box, choose the destination project, and optionally click *Revisit…* to schedule a task for a day. It is saved to the project's notes; the scheduled task appears on the calendar.
 
 ### Keyboard shortcuts
 
@@ -71,6 +73,7 @@ The code is primarily tested on Windows 10/11; it only uses cross-platform efram
 | `Ctrl+V` | With an image on the clipboard: attach it to the focused note (or a new *Screenshot* note) of the open project |
 | `Esc` | Close the date picker, image preview, link view, task popup, drag, focus mode, or the project panel |
 | `Alt` + drag | Duplicate tasks or notes instead of moving them (tasks ↔ calendar, task ↔ note, note → task) |
+| `Ctrl+Z` | Restore the last item deleted by dragging it to the trash zone (works multiple times, when not typing in a text field) |
 
 ## Where your data lives
 
@@ -106,7 +109,7 @@ Source layout:
 - `src/calendar.rs` – scrollable vertical week agenda + month grid + chips + double-click-to-day
 - `src/day_view.rs` – Day timeline: time blocks, drag to move / resize, time snapping, Alt-copy
 - `src/day.rs` – selected-day checklist, draggable task rows, floating task popup, add-task form
-- `src/sidebar.rs` — capture card + customizable categories + project list
+- `src/sidebar.rs` — capture card + customizable categories + project list + drag-to-delete trash zone
 - `src/notes.rs` – nested notes, link view, screenshot paste + preview, project focus mode
 - `src/overlay.rs` — date picker, drag ghost/drop, toasts, keyboard shortcuts
 - `src/widgets.rs`, `src/theme.rs` — hand-drawn widgets and the dark palette

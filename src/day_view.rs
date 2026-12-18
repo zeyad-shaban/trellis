@@ -400,7 +400,45 @@ impl TrellisApp {
             self.time_drag = None;
             return;
         }
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        let pointer = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let over_trash = pointer.map_or(false, |p| {
+            self.trash_rect.map_or(false, |r| r.contains(p))
+        });
+        if over_trash {
+            // Keep the task at its original time while hovering the trash so that
+            // Ctrl+Z restores exactly the pre-drag state.
+            if let Some(i) = self.db.task_index(&drag.task) {
+                if !drag.is_copy {
+                    self.db.tasks[i].time = drag.orig_time;
+                    self.db.tasks[i].duration_min = drag.orig_len;
+                }
+            }
+            if !down {
+                if drag.is_copy {
+                    self.db.delete_task(&drag.task);
+                    self.mark_dirty();
+                } else {
+                    let task_id = drag.task.clone();
+                    if let Some(undo) = self.db.take_task(&task_id) {
+                        let label = undo.label();
+                        self.push_undo(undo);
+                        self.toast = Some((
+                            format!("Deleted task · {label} · Ctrl+Z to undo"),
+                            crate::now_time(ctx) + 2.8,
+                        ));
+                        self.mark_dirty();
+                    }
+                }
+                self.time_drag = None;
+            }
+            return;
+        }
+        if !down {
             if drag.is_copy {
                 if let Some(i) = self.db.task_index(&drag.task) {
                     let unchanged = self.db.tasks[i].time == drag.orig_time
@@ -414,11 +452,7 @@ impl TrellisApp {
             self.time_drag = None;
             return;
         }
-        let Some(p) = ctx.input(|i| {
-            i.pointer
-                .interact_pos()
-                .or_else(|| i.pointer.latest_pos())
-        }) else {
+        let Some(p) = pointer else {
             return;
         };
         let Some(i) = self.db.task_index(&drag.task) else {

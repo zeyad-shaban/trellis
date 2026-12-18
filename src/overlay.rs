@@ -346,7 +346,16 @@ impl TrellisApp {
                 .interact_pos()
                 .or_else(|| i.pointer.latest_pos())
         });
-        let target = pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)));
+        let trash = pointer.and_then(|p| {
+            self.trash_rect
+                .filter(|r| r.contains(p))
+                .map(|r| (p, r))
+        });
+        let target = if trash.is_some() {
+            None
+        } else {
+            pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)))
+        };
 
         if let Some((_, _, rect)) = target {
             drop_highlight(ctx, rect, drag.color, "note_drop_target");
@@ -357,7 +366,25 @@ impl TrellisApp {
 
         if !ctx.input(|i| i.pointer.primary_down()) {
             let copy = ctx.input(|i| i.modifiers.alt);
-            if let Some((p, day, _)) = target {
+            if trash.is_some() {
+                if let Some(undo) = self.db.take_notes(&drag.note) {
+                    let label = undo.label();
+                    self.push_undo(undo);
+                    self.collapsed_notes.remove(&drag.note);
+                    if self
+                        .focus_note
+                        .as_ref()
+                        .map_or(false, |(id, _)| id == &drag.note)
+                    {
+                        self.focus_note = None;
+                    }
+                    self.toast = Some((
+                        format!("Deleted note · {label} · Ctrl+Z to undo"),
+                        now_time(ctx) + 2.8,
+                    ));
+                    self.mark_dirty();
+                }
+            } else if let Some((p, day, _)) = target {
                 let time = if day == self.anchor {
                     self.timeline_slot_at(p)
                 } else {
@@ -430,12 +457,21 @@ impl TrellisApp {
                 .interact_pos()
                 .or_else(|| i.pointer.latest_pos())
         });
-        let target = pointer.and_then(|p| {
-            self.category_rects
-                .iter()
-                .find(|(_, r)| r.contains(p))
-                .map(|(c, r)| (p, c.clone(), *r))
+        let trash = pointer.and_then(|p| {
+            self.trash_rect
+                .filter(|r| r.contains(p))
+                .map(|r| (p, r))
         });
+        let target = if trash.is_some() {
+            None
+        } else {
+            pointer.and_then(|p| {
+                self.category_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(p))
+                    .map(|(c, r)| (p, c.clone(), *r))
+            })
+        };
         if let Some((_, cat_id, rect)) = &target {
             let c = self
                 .db
@@ -448,7 +484,31 @@ impl TrellisApp {
             drag_ghost(ctx, p, &drag.name, drag.color, "project_drag_ghost", false);
         }
         if !ctx.input(|i| i.pointer.primary_down()) {
-            if let Some((_, cat, _)) = target {
+            if trash.is_some() {
+                if let Some(undo) = self.db.take_project(&drag.project) {
+                    let label = undo.label();
+                    self.push_undo(undo);
+                    if self.selected_project.as_deref() == Some(drag.project.as_str()) {
+                        self.selected_project = None;
+                        self.project_focus = false;
+                        self.link_view = None;
+                        self.preview_image = None;
+                        self.confirm_delete = None;
+                        self.focus_note = None;
+                    }
+                    if let Some(p) = &self.task_popup {
+                        let task_gone = self.db.task_index(&p.task).is_none();
+                        if task_gone {
+                            self.task_popup = None;
+                        }
+                    }
+                    self.toast = Some((
+                        format!("Deleted project · {label} · Ctrl+Z to undo"),
+                        now_time(ctx) + 2.8,
+                    ));
+                    self.mark_dirty();
+                }
+            } else if let Some((_, cat, _)) = target {
                 let current = self.db.project(&drag.project).map(|p| p.category.clone());
                 if current.as_deref() != Some(cat.as_str()) {
                     if let Some(p) = self.db.project_mut(&drag.project) {
@@ -488,13 +548,26 @@ impl TrellisApp {
                 .interact_pos()
                 .or_else(|| i.pointer.latest_pos())
         });
-        let day_target = pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)));
-        let notes_target = pointer.and_then(|p| {
-            self.notes_drop_rect
-                .as_ref()
-                .filter(|(_, r)| r.contains(p))
-                .map(|(pid, r)| (p, pid.clone(), *r))
+        let trash = pointer.and_then(|p| {
+            self.trash_rect
+                .filter(|r| r.contains(p))
+                .map(|r| (p, r))
         });
+        let day_target = if trash.is_some() {
+            None
+        } else {
+            pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)))
+        };
+        let notes_target = if trash.is_some() {
+            None
+        } else {
+            pointer.and_then(|p| {
+                self.notes_drop_rect
+                    .as_ref()
+                    .filter(|(_, r)| r.contains(p))
+                    .map(|(pid, r)| (p, pid.clone(), *r))
+            })
+        };
 
         if let Some((p, d, rect)) = day_target {
             let drop_time = self.timeline_slot_at(p);
@@ -510,7 +583,22 @@ impl TrellisApp {
         }
 
         if !ctx.input(|i| i.pointer.primary_down()) {
-            if let Some((_, notes_pid, _)) = notes_target {
+            if trash.is_some() {
+                if let Some(undo) = self.db.take_task(&drag.task) {
+                    let label = undo.label();
+                    self.push_undo(undo);
+                    if let Some(p) = &self.task_popup {
+                        if p.task == drag.task {
+                            self.task_popup = None;
+                        }
+                    }
+                    self.toast = Some((
+                        format!("Deleted task · {label} · Ctrl+Z to undo"),
+                        now_time(ctx) + 2.8,
+                    ));
+                    self.mark_dirty();
+                }
+            } else if let Some((_, notes_pid, _)) = notes_target {
                 let keep_task = alt;
                 if let Some(note) = self.db.task_to_note(&drag.task, Some(&notes_pid), keep_task) {
                     let msg = if keep_task {
@@ -616,6 +704,10 @@ impl TrellisApp {
             || self.preview_image.is_some()
             || self.task_popup.is_some();
         if overlay_open {
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
+            self.undo_last_delete(ctx);
             return;
         }
         let (left, right, up, down, esc) = ctx.input(|i| {

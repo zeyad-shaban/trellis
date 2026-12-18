@@ -2,8 +2,8 @@
 
 use crate::theme::*;
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Pos2, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Painter, Pos2, Rect,
+    Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use std::sync::Arc;
 
@@ -363,6 +363,53 @@ pub fn focus_button(ui: &mut Ui, active: bool) -> Response {
         ctx.set_cursor_icon(CursorIcon::PointingHand);
     }
     resp
+}
+
+/// Hand-drawn trash can icon used by the drag-to-delete drop zone.
+pub fn paint_trash_can(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size / 20.0;
+    let p = center;
+    let st = Stroke::new(1.6, color);
+    // Lid + handle.
+    painter.line_segment(
+        [p + vec2(-7.0 * s, -5.0 * s), p + vec2(7.0 * s, -5.0 * s)],
+        st,
+    );
+    painter.line_segment(
+        [p + vec2(-2.5 * s, -5.0 * s), p + vec2(-2.5 * s, -8.0 * s)],
+        st,
+    );
+    painter.line_segment(
+        [p + vec2(2.5 * s, -5.0 * s), p + vec2(2.5 * s, -8.0 * s)],
+        st,
+    );
+    painter.line_segment(
+        [p + vec2(-2.5 * s, -8.0 * s), p + vec2(2.5 * s, -8.0 * s)],
+        st,
+    );
+    // Body.
+    painter.line_segment(
+        [p + vec2(-4.6 * s, -2.5 * s), p + vec2(-3.8 * s, 8.0 * s)],
+        st,
+    );
+    painter.line_segment(
+        [p + vec2(4.6 * s, -2.5 * s), p + vec2(3.8 * s, 8.0 * s)],
+        st,
+    );
+    painter.line_segment(
+        [p + vec2(-3.8 * s, 8.0 * s), p + vec2(3.8 * s, 8.0 * s)],
+        st,
+    );
+    // Inner ribs.
+    let rib = Stroke::new(1.3, color);
+    painter.line_segment(
+        [p + vec2(-1.5 * s, 0.0), p + vec2(-1.2 * s, 5.2 * s)],
+        rib,
+    );
+    painter.line_segment(
+        [p + vec2(1.5 * s, 0.0), p + vec2(1.2 * s, 5.2 * s)],
+        rib,
+    );
 }
 
 /// Rounded progress bar. `ratio` is clamped to 0..=1.

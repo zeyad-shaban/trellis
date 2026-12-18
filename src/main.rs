@@ -153,6 +153,8 @@ pub struct TrellisApp {
     pub project_drag: Option<ProjectDrag>,
     pub category_rects: Vec<(Id, egui::Rect)>,
     pub notes_drop_rect: Option<(Id, egui::Rect)>,
+    pub trash_rect: Option<egui::Rect>,
+    pub undo_stack: Vec<DeleteUndo>,
     pub time_drag: Option<TimeDrag>,
     pub day_timeline: Option<DayTimeline>,
 
@@ -337,6 +339,8 @@ impl TrellisApp {
             project_drag: None,
             category_rects: Vec::new(),
             notes_drop_rect: None,
+            trash_rect: None,
+            undo_stack: Vec::new(),
             time_drag: None,
             day_timeline: None,
 
@@ -505,6 +509,24 @@ impl TrellisApp {
         self.mark_dirty();
     }
 
+    pub fn push_undo(&mut self, undo: DeleteUndo) {
+        self.undo_stack.push(undo);
+        if self.undo_stack.len() > 30 {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    pub fn undo_last_delete(&mut self, ctx: &egui::Context) {
+        let Some(undo) = self.undo_stack.pop() else {
+            self.toast = Some(("Nothing to undo".into(), now_time(ctx) + 1.6));
+            return;
+        };
+        let label = undo.label();
+        undo.restore(&mut self.db);
+        self.toast = Some((format!("Restored {label}"), now_time(ctx) + 2.0));
+        self.mark_dirty();
+    }
+
     pub fn start_drag(&mut self, id: &str, from: NaiveDate) {
         let Some(t) = self.db.tasks.iter().find(|t| t.id == id) else {
             return;
@@ -568,6 +590,7 @@ impl eframe::App for TrellisApp {
         self.day_timeline = None;
         self.day_panel_rect = None;
         self.notes_drop_rect = None;
+        self.trash_rect = None;
         if self
             .task_popup
             .as_ref()

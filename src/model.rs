@@ -689,6 +689,36 @@ impl Db {
         self.notes.retain(|n| n.project != id);
     }
 
+    /// Remove a project + its tasks/notes, keeping enough to undo (Ctrl+Z).
+    pub fn take_project(&mut self, id: &str) -> Option<DeleteUndo> {
+        let index = self.projects.iter().position(|p| p.id == id)?;
+        let project = self.projects.remove(index);
+        let mut tasks = Vec::new();
+        for i in (0..self.tasks.len()).rev() {
+            if self.tasks[i].project == id {
+                tasks.push((i, self.tasks.remove(i)));
+            }
+        }
+        let mut notes = Vec::new();
+        for i in (0..self.notes.len()).rev() {
+            if self.notes[i].project == id {
+                notes.push((i, self.notes.remove(i)));
+            }
+        }
+        Some(DeleteUndo::Project {
+            index,
+            project,
+            tasks,
+            notes,
+        })
+    }
+
+    pub fn take_task(&mut self, id: &str) -> Option<DeleteUndo> {
+        let index = self.tasks.iter().position(|t| t.id == id)?;
+        let task = self.tasks.remove(index);
+        Some(DeleteUndo::Task { index, task })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn add_task(
         &mut self,
@@ -908,6 +938,22 @@ impl Db {
 
     /// Remove a note and all of its descendants. Returns the removed notes.
     pub fn delete_note(&mut self, id: &str) -> Vec<Note> {
+        match self.take_notes(id) {
+            Some(DeleteUndo::Notes { items, .. }) => {
+                items.into_iter().map(|(_, n)| n).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Remove a note subtree, keeping indices for undo (Ctrl+Z).
+    pub fn take_notes(&mut self, id: &str) -> Option<DeleteUndo> {
+        let root = self.notes.iter().find(|n| n.id == id)?;
+        let label = if root.title.trim().is_empty() {
+            note_title_from(&root.body)
+        } else {
+            root.title.clone()
+        };
         let mut victims = HashSet::new();
         let mut queue = vec![id.to_string()];
         while let Some(cur) = queue.pop() {
@@ -920,16 +966,17 @@ impl Db {
                 }
             }
         }
-        let mut removed = Vec::new();
-        self.notes.retain(|n| {
-            if victims.contains(&n.id) {
-                removed.push(n.clone());
-                false
-            } else {
-                true
+        let mut items = Vec::new();
+        for i in (0..self.notes.len()).rev() {
+            if victims.contains(&self.notes[i].id) {
+                items.push((i, self.notes.remove(i)));
             }
-        });
-        removed
+        }
+        if items.is_empty() {
+            None
+        } else {
+            Some(DeleteUndo::Notes { label, items })
+        }
     }
 
     /// Clone a task. `day` moves the copy's planned day; `time` overrides its
@@ -1045,6 +1092,74 @@ impl Db {
             t.id
         });
         (note.id, task)
+    }
+}
+
+/// A deletion that can be restored with Ctrl+Z (drag-to-trash).
+#[derive(Clone)]
+pub enum DeleteUndo {
+    Task {
+        index: usize,
+        task: Task,
+    },
+    Notes {
+        label: String,
+        items: Vec<(usize, Note)>,
+    },
+    Project {
+        index: usize,
+        project: Project,
+        tasks: Vec<(usize, Task)>,
+        notes: Vec<(usize, Note)>,
+    },
+}
+
+impl DeleteUndo {
+    pub fn label(&self) -> String {
+        match self {
+            DeleteUndo::Task { task, .. } => {
+                if task.title.trim().is_empty() {
+                    "task".into()
+                } else {
+                    task.title.clone()
+                }
+            }
+            DeleteUndo::Notes { label, .. } => label.clone(),
+            DeleteUndo::Project { project, .. } => project.name.clone(),
+        }
+    }
+
+    pub fn restore(self, db: &mut Db) {
+        match self {
+            DeleteUndo::Task { index, task } => {
+                db.tasks.insert(index.min(db.tasks.len()), task);
+            }
+            DeleteUndo::Notes { items, .. } => {
+                restore_items(&mut db.notes, items);
+            }
+            DeleteUndo::Project {
+                index,
+                mut project,
+                tasks,
+                notes,
+            } => {
+                if !db.categories.iter().any(|c| c.id == project.category) {
+                    if let Some(c) = db.categories.first() {
+                        project.category = c.id.clone();
+                    }
+                }
+                db.projects.insert(index.min(db.projects.len()), project);
+                restore_items(&mut db.tasks, tasks);
+                restore_items(&mut db.notes, notes);
+            }
+        }
+    }
+}
+
+fn restore_items<T>(list: &mut Vec<T>, mut items: Vec<(usize, T)>) {
+    items.sort_by_key(|(i, _)| *i);
+    for (index, item) in items {
+        list.insert(index.min(list.len()), item);
     }
 }
 
@@ -1483,5 +1598,51 @@ mod tests {
         assert_eq!(removed.id, note2.id);
         assert!(db.tasks.iter().any(|x| x.id == made));
         assert_eq!(db.notes.iter().find(|n| n.id == child.id).unwrap().parent, None);
+    }
+
+    #[test]
+    fn trash_deletions_restore_exact_state_with_undo() {
+        let mut db = Db::seed();
+        let p1 = db.add_project("projects", "P1");
+        let p2 = db.add_project("growth", "P2");
+        let cat = db.add_category("Custom");
+        let pc = db.add_project(&cat.id, "PC");
+        let t1 = db.add_task(&p1.id, "T1", d(2026, 12, 18), Repeat::None, None);
+        let t2 = db.add_task(&p2.id, "T2", d(2026, 12, 19), Repeat::Daily, None);
+        let t3 = db.add_task(&pc.id, "T3", d(2026, 12, 20), Repeat::None, None);
+        let n1 = db.add_note(&p1.id, "N1", "body");
+        let n2 = db.add_subnote(&n1.id, "N2", "child").unwrap();
+        let n3 = db.add_note(&p2.id, "N3", "other");
+        let _ = (t1, t2, t3, n2, n3);
+        db.tasks[0].toggle_on(d(2026, 12, 18));
+
+        // Task undo, including its original position and completion state.
+        let before = serde_json::to_value(&db.tasks).unwrap();
+        let tid = db.tasks[1].id.clone();
+        let undo = db.take_task(&tid).unwrap();
+        assert_eq!(db.tasks.len(), 2);
+        undo.restore(&mut db);
+        assert_eq!(serde_json::to_value(&db.tasks).unwrap(), before);
+
+        // Note subtree undo gives back all descendants in their original order.
+        let before = serde_json::to_value(&db.notes).unwrap();
+        let undo = db.take_notes(&n1.id).unwrap();
+        assert_eq!(db.notes.len(), 1);
+        assert_eq!(undo.label(), "N1");
+        undo.restore(&mut db);
+        assert_eq!(serde_json::to_value(&db.notes).unwrap(), before);
+
+        // Project undo restores project, its tasks, and its notes in order.
+        let before_projects = serde_json::to_value(&db.projects).unwrap();
+        let before_tasks = serde_json::to_value(&db.tasks).unwrap();
+        let before_notes = serde_json::to_value(&db.notes).unwrap();
+        let undo = db.take_project(&p1.id).unwrap();
+        assert!(db.project(&p1.id).is_none());
+        assert!(db.tasks.iter().all(|t| t.project != p1.id));
+        assert!(db.notes.iter().all(|n| n.project != p1.id));
+        undo.restore(&mut db);
+        assert_eq!(serde_json::to_value(&db.projects).unwrap(), before_projects);
+        assert_eq!(serde_json::to_value(&db.tasks).unwrap(), before_tasks);
+        assert_eq!(serde_json::to_value(&db.notes).unwrap(), before_notes);
     }
 }
