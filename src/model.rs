@@ -658,6 +658,30 @@ impl Db {
         true
     }
 
+    /// Move `id` before/after `target` in the category list. Returns true if changed.
+    pub fn move_category_relative(&mut self, id: &str, target: &str, after: bool) -> bool {
+        if id == target {
+            return false;
+        }
+        let Some(from) = self.categories.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if !self.categories.iter().any(|c| c.id == target) {
+            return false;
+        }
+        let item = self.categories.remove(from);
+        let Some(mut to) = self.categories.iter().position(|c| c.id == target) else {
+            self.categories.insert(from.min(self.categories.len()), item);
+            return false;
+        };
+        if after {
+            to += 1;
+        }
+        let to = to.min(self.categories.len());
+        self.categories.insert(to, item);
+        true
+    }
+
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
@@ -681,6 +705,55 @@ impl Db {
         };
         self.projects.push(project.clone());
         project
+    }
+
+    /// Move project `id` next to `target` (also adopts the target's category).
+    pub fn move_project_relative(&mut self, id: &str, target: &str, after: bool) -> bool {
+        if id == target {
+            return false;
+        }
+        let Some(from) = self.projects.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let Some(target_cat) = self
+            .projects
+            .iter()
+            .find(|p| p.id == target)
+            .map(|p| p.category.clone())
+        else {
+            return false;
+        };
+        let mut item = self.projects.remove(from);
+        let Some(mut to) = self.projects.iter().position(|p| p.id == target) else {
+            self.projects.insert(from.min(self.projects.len()), item);
+            return false;
+        };
+        item.category = target_cat;
+        if after {
+            to += 1;
+        }
+        let to = to.min(self.projects.len());
+        self.projects.insert(to, item);
+        true
+    }
+
+    /// Move a project to the end of `category`. Returns true when the category or order changed.
+    pub fn move_project_to_category_end(&mut self, id: &str, category: &str) -> bool {
+        let Some(from) = self.projects.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let mut item = self.projects.remove(from);
+        let old_category = item.category.clone();
+        item.category = category.to_string();
+        let insert_at = self
+            .projects
+            .iter()
+            .rposition(|p| p.category == category)
+            .map(|i| i + 1)
+            .unwrap_or(self.projects.len());
+        let changed = old_category != category || insert_at != from;
+        self.projects.insert(insert_at, item);
+        changed
     }
 
     pub fn delete_project(&mut self, id: &str) {
@@ -745,6 +818,56 @@ impl Db {
         };
         self.tasks.push(task.clone());
         task
+    }
+
+    /// Create an unscheduled task at the top of its project's task list.
+    pub fn add_unscheduled_task(&mut self, project: &str, title: &str) -> Task {
+        let task = Task {
+            id: new_id(),
+            project: project.to_string(),
+            title: title.trim().to_string(),
+            notes: String::new(),
+            start: None,
+            deadline: None,
+            repeat: Repeat::None,
+            time: None,
+            duration_min: default_duration_min(),
+            done: false,
+            done_on: None,
+            done_dates: BTreeSet::new(),
+            created: today(),
+        };
+        let pos = self
+            .tasks
+            .iter()
+            .position(|t| t.project == project)
+            .unwrap_or(self.tasks.len());
+        self.tasks.insert(pos, task.clone());
+        task
+    }
+
+    /// Move task `id` before/after `target` in the shared task order.
+    pub fn move_task_relative(&mut self, id: &str, target: &str, after: bool) -> bool {
+        if id == target {
+            return false;
+        }
+        let Some(from) = self.tasks.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        if !self.tasks.iter().any(|t| t.id == target) {
+            return false;
+        }
+        let item = self.tasks.remove(from);
+        let Some(mut to) = self.tasks.iter().position(|t| t.id == target) else {
+            self.tasks.insert(from.min(self.tasks.len()), item);
+            return false;
+        };
+        if after {
+            to += 1;
+        }
+        let to = to.min(self.tasks.len());
+        self.tasks.insert(to, item);
+        true
     }
 
     pub fn delete_task(&mut self, id: &str) {
@@ -865,6 +988,78 @@ impl Db {
             .collect();
         idxs.reverse();
         idxs
+    }
+
+    /// Move a note before/after a sibling (same project and parent) in visual order.
+    pub fn move_note_relative(&mut self, id: &str, target: &str, after: bool) -> bool {
+        if id == target {
+            return false;
+        }
+        let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() else {
+            return false;
+        };
+        let Some(target_note) = self.notes.iter().find(|n| n.id == target).cloned() else {
+            return false;
+        };
+        if note.project != target_note.project || note.parent != target_note.parent {
+            return false;
+        }
+        let project = note.project.clone();
+        let parent = note.parent.clone();
+        let is_root_note = |n: &Note| -> bool {
+            n.parent.as_deref().map_or(true, |p| {
+                p == n.id
+                    || !self
+                        .notes
+                        .iter()
+                        .any(|x| x.project == n.project && x.id == p)
+            })
+        };
+        let mut slots: Vec<usize> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                if n.project != project {
+                    return false;
+                }
+                match &parent {
+                    Some(p) if p != &note.id && note.parent.is_some() && !is_root_note(&note) => {
+                        n.parent.as_deref() == Some(p.as_str()) && &n.id != p
+                    }
+                    _ => is_root_note(n),
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !slots.iter().any(|&i| self.notes[i].id == id)
+            || !slots.iter().any(|&i| self.notes[i].id == target)
+        {
+            return false;
+        }
+        slots.sort_unstable();
+        // Visual order is newest/index-reversed; keep that same convention.
+        let mut visual: Vec<Id> = slots.iter().rev().map(|&i| self.notes[i].id.clone()).collect();
+        visual.retain(|x| x != id);
+        let Some(mut at) = visual.iter().position(|x| x == target) else {
+            return false;
+        };
+        if after {
+            at += 1;
+        }
+        visual.insert(at.min(visual.len()), id.to_string());
+        let desired: Vec<Note> = visual
+            .iter()
+            .rev()
+            .filter_map(|nid| self.notes.iter().find(|n| &n.id == nid).cloned())
+            .collect();
+        if desired.len() != slots.len() {
+            return false;
+        }
+        for (slot, note) in slots.into_iter().zip(desired) {
+            self.notes[slot] = note;
+        }
+        true
     }
 
     pub fn add_note(&mut self, project: &str, title: &str, body: &str) -> Note {
@@ -1112,6 +1307,16 @@ pub enum DeleteUndo {
         tasks: Vec<(usize, Task)>,
         notes: Vec<(usize, Note)>,
     },
+    /// Undo an Alt-drag duplicate by removing the created task(s).
+    CreatedTask {
+        label: String,
+        ids: Vec<Id>,
+    },
+    /// Undo an Alt-drag task-to-note copy by removing the created note(s).
+    CreatedNote {
+        label: String,
+        ids: Vec<Id>,
+    },
 }
 
 impl DeleteUndo {
@@ -1126,6 +1331,18 @@ impl DeleteUndo {
             }
             DeleteUndo::Notes { label, .. } => label.clone(),
             DeleteUndo::Project { project, .. } => project.name.clone(),
+            DeleteUndo::CreatedTask { label, .. } => label.clone(),
+            DeleteUndo::CreatedNote { label, .. } => label.clone(),
+        }
+    }
+
+    /// Toast text after applying this undo entry.
+    pub fn toast(&self) -> String {
+        match self {
+            DeleteUndo::CreatedTask { .. } | DeleteUndo::CreatedNote { .. } => {
+                format!("Undid duplicate - {}", self.label())
+            }
+            _ => format!("Restored {}", self.label()),
         }
     }
 
@@ -1151,6 +1368,12 @@ impl DeleteUndo {
                 db.projects.insert(index.min(db.projects.len()), project);
                 restore_items(&mut db.tasks, tasks);
                 restore_items(&mut db.notes, notes);
+            }
+            DeleteUndo::CreatedTask { ids, .. } => {
+                db.tasks.retain(|t| !ids.contains(&t.id));
+            }
+            DeleteUndo::CreatedNote { ids, .. } => {
+                db.notes.retain(|n| !ids.contains(&n.id));
             }
         }
     }
@@ -1644,5 +1867,112 @@ mod tests {
         assert_eq!(serde_json::to_value(&db.projects).unwrap(), before_projects);
         assert_eq!(serde_json::to_value(&db.tasks).unwrap(), before_tasks);
         assert_eq!(serde_json::to_value(&db.notes).unwrap(), before_notes);
+    }
+
+    #[test]
+    fn categories_projects_tasks_and_notes_can_be_reordered() {
+        let mut db = Db::seed();
+        let cats: Vec<Id> = db.categories.iter().map(|c| c.id.clone()).collect();
+        assert!(db.move_category_relative(&cats[2], &cats[0], false));
+        let names: Vec<&str> = db.categories.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Health", "Projects", "Growth"]);
+
+        let p1 = db.add_project("projects", "P1");
+        let p2 = db.add_project("projects", "P2");
+        let p3 = db.add_project("growth", "P3");
+        assert!(db.move_project_relative(&p1.id, &p2.id, true));
+        let order: Vec<&str> = db
+            .projects
+            .iter()
+            .filter(|p| p.category == "projects")
+            .map(|p| p.name.as_str())
+            .collect();
+        assert!(order.ends_with(&["P2", "P1"]));
+        // Move P3 next to P2: it adopts the Projects category.
+        assert!(db.move_project_relative(&p3.id, &p2.id, false));
+        assert_eq!(db.project(&p3.id).unwrap().category, "projects");
+        let order: Vec<&str> = db
+            .projects
+            .iter()
+            .filter(|p| p.category == "projects")
+            .map(|p| p.name.as_str())
+            .collect();
+        let i3 = order.iter().position(|x| *x == "P3").unwrap();
+        let i2 = order.iter().position(|x| *x == "P2").unwrap();
+        assert!(i3 < i2);
+
+        let t1 = db.add_task(&p1.id, "T1", d(2026, 12, 18), Repeat::None, None);
+        let t2 = db.add_task(&p1.id, "T2", d(2026, 12, 18), Repeat::None, None);
+        let t3 = db.add_task(&p1.id, "T3", d(2026, 12, 18), Repeat::None, None);
+        assert!(db.move_task_relative(&t3.id, &t1.id, false));
+        let ids: Vec<&Id> = db.tasks.iter().map(|t| &t.id).collect();
+        let a = ids.iter().position(|x| *x == &t3.id).unwrap();
+        let b = ids.iter().position(|x| *x == &t1.id).unwrap();
+        assert!(a < b);
+        let _ = t2;
+
+        // Unscheduled task lands at the top of its project's task list.
+        let u = db.add_unscheduled_task(&p2.id, "Unscheduled");
+        assert_eq!(u.start, None);
+        let first_p2 = db.tasks.iter().find(|t| t.project == p2.id).unwrap();
+        assert_eq!(first_p2.id, u.id);
+
+        // Notes reorder within siblings in visual (newest-first) order.
+        let n1 = db.add_note(&p1.id, "N1", "");
+        let n2 = db.add_note(&p1.id, "N2", "");
+        let n3 = db.add_note(&p1.id, "N3", "");
+        let titles = |db: &Db| -> Vec<String> {
+            db.root_notes_for(&p1.id)
+                .iter()
+                .map(|&i| db.notes[i].title.clone())
+                .collect()
+        };
+        assert_eq!(titles(&db), vec!["N3", "N2", "N1"]);
+        assert!(db.move_note_relative(&n1.id, &n3.id, false));
+        assert_eq!(titles(&db), vec!["N1", "N3", "N2"]);
+        assert!(db.move_note_relative(&n1.id, &n2.id, true));
+        assert_eq!(titles(&db), vec!["N3", "N2", "N1"]);
+        // Child notes reorder among themselves without touching root notes.
+        let c1 = db.add_subnote(&n3.id, "C1", "").unwrap();
+        let c2 = db.add_subnote(&n3.id, "C2", "").unwrap();
+        assert!(db.move_note_relative(&c1.id, &c2.id, false));
+        let child_titles: Vec<String> = db
+            .child_notes_for(&p1.id, &n3.id)
+            .iter()
+            .map(|&i| db.notes[i].title.clone())
+            .collect();
+        assert_eq!(child_titles, vec!["C1", "C2"]);
+        // Cannot reorder across levels.
+        assert!(!db.move_note_relative(&c1.id, &n1.id, false));
+    }
+
+    #[test]
+    fn undo_created_task_and_note_removes_duplicates() {
+        let mut db = Db::seed();
+        let p = db.add_project("projects", "A");
+        let t = db.add_task(&p.id, "Original", d(2026, 12, 18), Repeat::None, None);
+        let copy = db
+            .duplicate_task_on(&t.id, Some(d(2026, 12, 19)), None)
+            .unwrap();
+        assert!(db.task_index(&copy).is_some());
+        let undo = DeleteUndo::CreatedTask {
+            label: "Original".into(),
+            ids: vec![copy.clone()],
+        };
+        assert_eq!(undo.toast(), "Undid duplicate - Original");
+        undo.restore(&mut db);
+        assert!(db.task_index(&copy).is_none());
+        assert!(db.task_index(&t.id).is_some());
+
+        let note = db.task_to_note(&t.id, None, true).unwrap();
+        assert!(db.notes.iter().any(|n| n.id == note.id));
+        let undo = DeleteUndo::CreatedNote {
+            label: note.title.clone(),
+            ids: vec![note.id.clone()],
+        };
+        assert!(undo.toast().starts_with("Undid duplicate"));
+        undo.restore(&mut db);
+        assert!(db.notes.iter().all(|n| n.id != note.id));
+        assert!(db.task_index(&t.id).is_some());
     }
 }

@@ -446,6 +446,16 @@ impl TrellisApp {
                     if unchanged {
                         self.db.delete_task(&drag.task);
                         self.mark_dirty();
+                    } else {
+                        let label = self.db.tasks[i].title.clone();
+                        self.push_undo(DeleteUndo::CreatedTask {
+                            label,
+                            ids: vec![drag.task.clone()],
+                        });
+                        self.toast = Some((
+                            "Task copied - Ctrl+Z to undo".into(),
+                            crate::now_time(ctx) + 2.2,
+                        ));
                     }
                 }
             }

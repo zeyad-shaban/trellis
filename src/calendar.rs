@@ -15,6 +15,8 @@ use eframe::egui::{
 
 impl TrellisApp {
     /// Week view: scrollable day sections with tasks stacked vertically under each other.
+    /// Continues into the next weeks below (dimmed) so upcoming days are visible without
+    /// switching weeks; scroll back up or pick a day to make that week current.
     pub fn calendar_week(&mut self, ui: &mut Ui, area: Rect) {
         let today = today();
         let ws = week_start(self.anchor);
@@ -24,6 +26,7 @@ impl TrellisApp {
         let mut pending_popup: Option<(Id, Pos2)> = None;
         let mut pending_toggle: Option<(Id, NaiveDate)> = None;
         let mut pending_drag: Option<(Id, NaiveDate)> = None;
+        const SHOW_WEEKS: i64 = 4;
 
         ScrollArea::vertical()
             .id_salt("week_scroll")
@@ -34,8 +37,32 @@ impl TrellisApp {
                 ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
                 let viewport = ui.clip_rect();
 
-                for i in 0..7 {
-                    let day = ws + Duration::days(i);
+                for idx in 0..(SHOW_WEEKS * 7) {
+                    let day = ws + Duration::days(idx);
+                    let in_week = idx < 7;
+
+                    if idx > 0 && idx % 7 == 0 {
+                        let width = ui.available_width().max(200.0);
+                        let (sep, _) =
+                            ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                        let label = format!("LATER - WEEK OF {}", day.format("%b %-d").to_string().to_uppercase());
+                        text_at(
+                            ui,
+                            &label,
+                            pos2(sep.left() + 14.0, sep.center().y - 7.0),
+                            10.0,
+                            FAINT,
+                            sep.width() - 28.0,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                pos2(sep.left() + 14.0, sep.center().y + 6.0),
+                                pos2(sep.right() - 10.0, sep.center().y + 6.0),
+                            ],
+                            Stroke::new(1.0, alpha(BORDER, 170)),
+                        );
+                    }
+
                     let rows = self.rows_for_day(day);
                     const CHIP_H: f32 = 22.0;
                     const GAP_Y: f32 = 3.0;
@@ -60,28 +87,39 @@ impl TrellisApp {
                         cell_resp.hovered() && self.drag.is_none(),
                         0.12,
                     );
-                    let base = if is_today {
+                    let base = if !in_week {
+                        mix(PANEL, BG, 0.45)
+                    } else if is_today {
                         mix(PANEL, ACCENT, 0.10)
                     } else if selected {
                         mix(PANEL, CARD, 0.55)
                     } else {
                         PANEL
                     };
-                    let fill = mix(base, CARD, hover * 0.8);
+                    let fill = mix(base, CARD, hover * if in_week { 0.8 } else { 0.45 });
                     let radius = CornerRadius::same(12);
                     ui.painter().rect_filled(rect, radius, fill);
                     if selected {
                         ui.painter().rect_stroke(
                             rect,
                             radius,
-                            Stroke::new(1.2, alpha(ACCENT, 160)),
+                            Stroke::new(
+                                1.2,
+                                alpha(ACCENT, if in_week { 160 } else { 115 }),
+                            ),
                             StrokeKind::Inside,
                         );
                     }
 
                     // Date block on the left.
                     let wd = day.format("%a").to_string().to_uppercase();
-                    let wd_color = if is_today { ACCENT } else { FAINT };
+                    let wd_color = if !in_week {
+                        alpha(FAINT, 150)
+                    } else if is_today {
+                        ACCENT
+                    } else {
+                        FAINT
+                    };
                     text_at(
                         ui,
                         &wd,
@@ -90,7 +128,13 @@ impl TrellisApp {
                         wd_color,
                         60.0,
                     );
-                    let day_color = if is_today || selected { TEXT } else { MUTED };
+                    let day_color = if !in_week {
+                        FAINT
+                    } else if is_today || selected {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
                     text_at(
                         ui,
                         &day.day().to_string(),
@@ -103,7 +147,7 @@ impl TrellisApp {
                     ui.painter().vline(
                         rect.left() + date_w + 6.0,
                         (rect.top() + 8.0)..=(rect.bottom() - 8.0),
-                        Stroke::new(1.0, BORDER),
+                        Stroke::new(1.0, alpha(BORDER, if in_week { 255 } else { 150 })),
                     );
 
                     let chips_rect = Rect::from_min_max(
@@ -115,7 +159,7 @@ impl TrellisApp {
                         if is_today {
                             let g = galley_single(
                                 ui,
-                                "Nothing planned — drag a task or note here",
+                                "Nothing planned - drag a task or note here",
                                 FontId::new(12.0, FontFamily::Proportional),
                                 FAINT,
                                 chips_rect.width(),
@@ -153,6 +197,13 @@ impl TrellisApp {
                                         chips_rect.width(),
                                         CHIP_H,
                                     );
+                                    if visible_rect.is_positive() {
+                                        self.week_chip_rects.push((
+                                            day,
+                                            row.id.clone(),
+                                            cr.response.rect,
+                                        ));
+                                    }
                                     if cr.toggled {
                                         chip_toggled = Some(row.id.clone());
                                     } else if cr.response.double_clicked() {
@@ -204,13 +255,17 @@ impl TrellisApp {
             self.toggle_task(&id, day);
         }
         if let Some((id, from)) = pending_drag {
-            self.start_drag(&id, from);
+            self.start_drag(&id, Some(from));
         }
         if let Some(d) = pending_open_day {
             self.anchor = d;
+            self.week_scroll_anchor = true;
             self.view = ViewMode::Day;
             self.task_popup = None;
         } else if let Some(d) = pending_select {
+            if week_start(d) != ws {
+                self.week_scroll_anchor = true;
+            }
             self.anchor = d;
         }
         if let Some((id, pos)) = pending_popup {
@@ -461,7 +516,7 @@ impl TrellisApp {
             self.toggle_task(&id, day);
         }
         if let Some((id, from)) = pending_drag {
-            self.start_drag(&id, from);
+            self.start_drag(&id, Some(from));
         }
         if let Some(d) = pending_open_day {
             self.anchor = d;

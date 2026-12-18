@@ -4,10 +4,12 @@
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::*;
-use crate::{TrellisApp, domain_of, friendly_date, now_time, short_link, texture_for};
+use crate::{
+    RowData, TrellisApp, domain_of, friendly_date, now_time, short_date, short_link, texture_for,
+};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, Ui, vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Layout, Margin,
+    Pos2, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,6 +23,7 @@ struct NoteAction {
     open_link: Option<String>,
     preview_image: Option<String>,
     start_drag: Option<Id>,
+    rect: Option<egui::Rect>,
 }
 
 impl TrellisApp {
@@ -284,6 +287,9 @@ impl TrellisApp {
                 });
             });
 
+        // ----- project tasks (add here, drag to schedule/reorder) -----
+        self.project_tasks_section(ui, &pid, color);
+
         // ----- notes -----
         ui.add_space(10.0);
         let mut add_note_clicked = false;
@@ -351,6 +357,196 @@ impl TrellisApp {
             });
     }
 
+    /// Project tasks list + add form. New tasks start unscheduled so they can
+    /// be dragged onto a calendar day or the Day timeline to get a time slot.
+    fn project_tasks_section(&mut self, ui: &mut Ui, pid: &Id, color: Color32) {
+        let today = today();
+        let ctx = ui.ctx().clone();
+        let tasks: Vec<RowData> = self
+            .db
+            .tasks
+            .iter()
+            .filter(|t| &t.project == pid)
+            .map(|t| {
+                let done = if t.is_repeating() {
+                    t.is_done_on(today)
+                } else {
+                    t.done
+                };
+                self.row_from_task(t, done)
+            })
+            .collect();
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("TASKS").size(10.5).strong().color(MUTED));
+            ui.label(RichText::new(tasks.len().to_string()).size(10.5).color(FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("drag a task to the calendar or timeline")
+                        .size(10.5)
+                        .color(FAINT),
+                );
+            });
+        });
+        ui.add_space(3.0);
+
+        let mut pending_toggle: Option<Id> = None;
+        let mut pending_popup: Option<(Id, Pos2)> = None;
+        let mut pending_drag: Option<Id> = None;
+
+        if tasks.is_empty() {
+            Frame::NONE
+                .fill(CARD)
+                .corner_radius(10)
+                .inner_margin(8)
+                .stroke(Stroke::new(1.0, BORDER))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(
+                            "No tasks yet - add one below and drag it onto the calendar/timeline.",
+                        )
+                        .size(11.5)
+                        .color(FAINT),
+                    );
+                });
+        } else {
+            let list_max_h = (tasks.len() as f32 * 27.0 + 8.0).clamp(36.0, 176.0);
+            ScrollArea::vertical()
+                .id_salt(("project_tasks_scroll", pid))
+                .max_height(list_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                    for row in &tasks {
+                        let row_resp = ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.set_width(ui.available_width());
+                            let grip = drag_grip(ui).on_hover_text(
+                                "Drag to reorder, schedule on the calendar, or drop on trash",
+                            );
+                            if grip.drag_started() {
+                                pending_drag = Some(row.id.clone());
+                            }
+                            if check_box(ui, row.done, row.color, 16.0).clicked() {
+                                pending_toggle = Some(row.id.clone());
+                            }
+                            let status = match (row.start, row.time) {
+                                (Some(d), Some(t)) => {
+                                    format!("{} {}", short_date(d), format_time(t))
+                                }
+                                (Some(d), None) => short_date(d),
+                                (None, _) => "Unscheduled".into(),
+                            };
+                            let status_color = if row.start.is_none() {
+                                ACCENT
+                            } else if let Some(dl) = row.deadline {
+                                if dl < today && !row.done {
+                                    AMBER
+                                } else {
+                                    MUTED
+                                }
+                            } else {
+                                MUTED
+                            };
+                            let status_w = (text_width(
+                                ui,
+                                &status,
+                                FontId::new(11.0, FontFamily::Proportional),
+                            ) + 4.0)
+                                .clamp(44.0, 128.0);
+                            let title_w = (ui.available_width() - status_w - 10.0).max(40.0);
+                            let title_resp = text_trunc_drag(
+                                ui,
+                                &row.title,
+                                12.8,
+                                if row.done { FAINT } else { TEXT },
+                                title_w,
+                                row.done,
+                            );
+                            if title_resp.drag_started() {
+                                pending_drag = Some(row.id.clone());
+                            }
+                            if title_resp.double_clicked() {
+                                pending_popup = Some((
+                                    row.id.clone(),
+                                    title_resp.rect.left_bottom() + vec2(0.0, 6.0),
+                                ));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                text_trunc(ui, &status, 11.0, status_color, status_w, false);
+                            });
+                        });
+                        self.project_task_rects
+                            .push((row.id.clone(), row_resp.response.rect));
+                    }
+                });
+        }
+
+        if let Some(id) = pending_toggle {
+            self.toggle_task(&id, today);
+        }
+        if let Some(id) = pending_drag {
+            let from = self
+                .db
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.start);
+            self.start_drag(&id, from);
+        }
+        if let Some((id, pos)) = pending_popup {
+            self.open_task_popup(&id, pos, &ctx);
+        }
+
+        // Add task form
+        ui.add_space(4.0);
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let avail = ui.available_width();
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.new_project_task_title)
+                    .id(egui::Id::unique("project_new_task"))
+                    .hint_text(
+                        RichText::new("Add a task to this project...")
+                            .size(12.0)
+                            .color(FAINT),
+                    )
+                    .desired_width((avail - 58.0).max(80.0))
+                    .frame(
+                        Frame::NONE
+                            .fill(INPUT)
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(8, 7)),
+                    ),
+            );
+            if self.focus_project_task_input {
+                resp.request_focus();
+                self.focus_project_task_input = false;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if soft_button(ui, "Add", TEXT).clicked() {
+                submit = true;
+            }
+        });
+        if submit {
+            self.submit_project_task(pid);
+        }
+        ui.label(
+            RichText::new(
+                "New tasks are unscheduled - drag one onto a day or the Day timeline to give it a time slot.",
+            )
+            .size(10.5)
+            .color(FAINT),
+        );
+        let _ = color;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_notes_tree(
         &mut self,
@@ -376,6 +572,14 @@ impl TrellisApp {
                 continue;
             }
             let action = self.note_card(ui, idx, depth, img_dir, &note_id);
+            if let Some(rect) = action.rect {
+                self.note_rects.push((
+                    note_id.clone(),
+                    parent.map(str::to_string),
+                    project.to_string(),
+                    rect,
+                ));
+            }
 
             if action.changed {
                 *pending_changed = true;
@@ -455,7 +659,7 @@ impl TrellisApp {
         let collapsed = self.collapsed_notes.contains(note_id);
         let old_indent = ui.spacing().indent;
         ui.spacing_mut().indent = 14.0 * depth as f32;
-        ui.indent(("note_depth", note_id), |ui| {
+        let outer = ui.indent(("note_depth", note_id), |ui| {
             Frame::NONE
                 .fill(CARD)
                 .corner_radius(12)
@@ -597,8 +801,9 @@ impl TrellisApp {
                             }
                         });
                     }
-                });
+                })
         });
+        action.rect = Some(outer.inner.response.rect);
         ui.spacing_mut().indent = old_indent;
         action
     }

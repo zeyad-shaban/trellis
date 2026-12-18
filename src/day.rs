@@ -507,7 +507,7 @@ impl TrellisApp {
             Vec::new()
         };
         let ctx = ui.ctx().clone();
-        let mut pending_drag: Option<(Id, NaiveDate)> = None;
+        let mut pending_drag: Option<(Id, Option<NaiveDate>)> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
 
         // Header
@@ -581,7 +581,7 @@ impl TrellisApp {
                             if title_resp.drag_started() {
                                 pending_drag = Some((
                                     row.id.clone(),
-                                    row.start.unwrap_or(today),
+                                    Some(row.start.unwrap_or(today)),
                                 ));
                             }
                             if title_resp.double_clicked() {
@@ -640,7 +640,7 @@ impl TrellisApp {
                             if title_resp.drag_started() {
                                 pending_drag = Some((
                                     row.id.clone(),
-                                    row.start.unwrap_or(day),
+                                    Some(row.start.unwrap_or(day)),
                                 ));
                             }
                             if title_resp.double_clicked() {
@@ -697,8 +697,9 @@ impl TrellisApp {
                 for row in &rows {
                     let mut toggle = false;
                     let mut pick: Option<(Pos2, NaiveDate)> = None;
-                    ui.horizontal(|ui| {
+                    let row_resp = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.set_width(ui.available_width());
                         if check_box(ui, row.done, row.color, 18.0).clicked() {
                             toggle = true;
                         }
@@ -713,11 +714,11 @@ impl TrellisApp {
                         if title_resp.drag_started() {
                             pending_drag = Some((
                                 row.id.clone(),
-                                if row.repeating {
+                                Some(if row.repeating {
                                     day
                                 } else {
                                     row.start.unwrap_or(day)
-                                },
+                                }),
                             ));
                         }
                         if title_resp.double_clicked() {
@@ -757,6 +758,8 @@ impl TrellisApp {
                             }
                         }
                     });
+                    self.day_task_rects
+                        .push((row.id.clone(), row_resp.response.rect));
                     if toggle {
                         self.toggle_task(&row.id, day);
                     }

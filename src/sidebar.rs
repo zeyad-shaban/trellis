@@ -3,7 +3,9 @@
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::*;
-use crate::{DatePick, PickTarget, TrellisApp, clamp_popup, now_time, short_date};
+use crate::{
+    CategoryDrag, DatePick, PickTarget, TrellisApp, clamp_popup, now_time, short_date,
+};
 use chrono::NaiveDate;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Layout, RichText,
@@ -186,6 +188,7 @@ impl TrellisApp {
         let mut add_commit: Option<(Id, String)> = None;
         let mut cancel_add = false;
         let mut drag_start: Option<Id> = None;
+        let mut cat_drag_start: Option<Id> = None;
         let mut start_rename: Option<(Id, String)> = None;
         let mut rename_commit: Option<(Id, String)> = None;
         let mut cancel_rename = false;
@@ -194,6 +197,7 @@ impl TrellisApp {
         let mut add_category_commit: Option<String> = None;
         let mut cancel_add_category = false;
         self.category_rects.clear();
+        self.project_rects.clear();
 
         let cats = self.db.categories.clone();
         const TRASH_H: f32 = 46.0;
@@ -248,6 +252,12 @@ impl TrellisApp {
                         });
                     } else {
                         ui.horizontal(|ui| {
+                            if drag_grip(ui)
+                                .on_hover_text("Drag to reorder this category")
+                                .drag_started()
+                            {
+                                cat_drag_start = Some(cat.id.clone());
+                            }
                             let (dot, _) =
                                 ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                             ui.painter().circle_filled(dot.center(), 3.5, cat_color);
@@ -325,6 +335,8 @@ impl TrellisApp {
                             vec2(ui.available_width(), 30.0),
                             Sense::click_and_drag(),
                         );
+                        self.project_rects
+                            .push((id.clone(), cat.id.clone(), rect));
                         let hover = ui
                             .ctx()
                             .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1);
@@ -465,7 +477,7 @@ impl TrellisApp {
                 ui.add_space(14.0);
                 ui.label(
                     RichText::new(
-                        "Click a project to open its notes.\nDouble-click a category to rename it.\nDrag a project onto another category to move it.\nDrag notes onto days to make tasks, or tasks onto notes to turn them into notes.\nHold Alt while dragging tasks or notes to duplicate.",
+                        "Click a project to open its tasks + notes.\nDouble-click a category to rename it.\nDrag category grips or projects to reorder them; drop a project on another category to move it.\nDrag notes onto days to make tasks, or tasks onto notes to turn them into notes.\nHold Alt while dragging tasks or notes to duplicate (Ctrl+Z undoes the copy).",
                     )
                     .size(11.0)
                     .color(FAINT),
@@ -588,6 +600,15 @@ impl TrellisApp {
             self.new_category_name.clear();
             self.toast = Some((format!("Added category {}", c.name), -1.0));
             self.mark_dirty();
+        }
+        if let Some(id) = cat_drag_start {
+            if let Some(c) = self.db.category(&id) {
+                self.category_drag = Some(CategoryDrag {
+                    category: id,
+                    name: c.label().to_string(),
+                    color: category_color(c),
+                });
+            }
         }
         if let Some(id) = drag_start {
             if let Some(p) = self.db.project(&id) {

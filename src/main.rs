@@ -41,7 +41,7 @@ pub enum ViewMode {
 #[derive(Clone)]
 pub struct DragState {
     pub task: Id,
-    pub from: NaiveDate,
+    pub from: Option<NaiveDate>,
     pub title: String,
     pub color: Color32,
 }
@@ -54,13 +54,21 @@ pub struct NoteDrag {
     pub color: Color32,
 }
 
-/// Dragging a project onto another category in the sidebar.
+/// Dragging a project onto another category / project in the sidebar.
 #[derive(Clone)]
 pub struct ProjectDrag {
     pub project: Id,
     pub name: String,
     pub color: Color32,
     pub from: Id,
+}
+
+/// Dragging a category header to reorder it in the sidebar.
+#[derive(Clone)]
+pub struct CategoryDrag {
+    pub category: Id,
+    pub name: String,
+    pub color: Color32,
 }
 
 /// Floating task details popup (opened by double-clicking a task).
@@ -151,7 +159,13 @@ pub struct TrellisApp {
     pub day_panel_rect: Option<(NaiveDate, egui::Rect)>,
     pub note_drag: Option<NoteDrag>,
     pub project_drag: Option<ProjectDrag>,
+    pub category_drag: Option<CategoryDrag>,
     pub category_rects: Vec<(Id, egui::Rect)>,
+    pub project_rects: Vec<(Id, Id, egui::Rect)>,
+    pub week_chip_rects: Vec<(NaiveDate, Id, egui::Rect)>,
+    pub day_task_rects: Vec<(Id, egui::Rect)>,
+    pub project_task_rects: Vec<(Id, egui::Rect)>,
+    pub note_rects: Vec<(Id, Option<Id>, Id, egui::Rect)>,
     pub notes_drop_rect: Option<(Id, egui::Rect)>,
     pub trash_rect: Option<egui::Rect>,
     pub undo_stack: Vec<DeleteUndo>,
@@ -163,6 +177,8 @@ pub struct TrellisApp {
     pub new_repeat: Repeat,
     pub new_deadline: Option<NaiveDate>,
     pub focus_new_title: bool,
+    pub new_project_task_title: String,
+    pub focus_project_task_input: bool,
 
     // floating task details popup
     pub task_popup: Option<TaskPopup>,
@@ -337,7 +353,13 @@ impl TrellisApp {
             day_panel_rect: None,
             note_drag: None,
             project_drag: None,
+            category_drag: None,
             category_rects: Vec::new(),
+            project_rects: Vec::new(),
+            week_chip_rects: Vec::new(),
+            day_task_rects: Vec::new(),
+            project_task_rects: Vec::new(),
+            note_rects: Vec::new(),
             notes_drop_rect: None,
             trash_rect: None,
             undo_stack: Vec::new(),
@@ -348,6 +370,8 @@ impl TrellisApp {
             new_repeat: Repeat::None,
             new_deadline: None,
             focus_new_title: false,
+            new_project_task_title: String::new(),
+            focus_project_task_input: false,
 
             task_popup: None,
 
@@ -521,13 +545,27 @@ impl TrellisApp {
             self.toast = Some(("Nothing to undo".into(), now_time(ctx) + 1.6));
             return;
         };
-        let label = undo.label();
+        let msg = undo.toast();
         undo.restore(&mut self.db);
-        self.toast = Some((format!("Restored {label}"), now_time(ctx) + 2.0));
+        if let Some(p) = &self.task_popup {
+            if self.db.task_index(&p.task).is_none() {
+                self.task_popup = None;
+            }
+        }
+        if self
+            .focus_note
+            .as_ref()
+            .map_or(false, |(id, _)| self.db.notes.iter().all(|n| &n.id != id))
+        {
+            self.focus_note = None;
+        }
+        self.collapsed_notes
+            .retain(|id| self.db.notes.iter().any(|n| &n.id == id));
+        self.toast = Some((msg, now_time(ctx) + 2.0));
         self.mark_dirty();
     }
 
-    pub fn start_drag(&mut self, id: &str, from: NaiveDate) {
+    pub fn start_drag(&mut self, id: &str, from: Option<NaiveDate>) {
         let Some(t) = self.db.tasks.iter().find(|t| t.id == id) else {
             return;
         };
@@ -564,6 +602,18 @@ impl TrellisApp {
         self.focus_new_title = true;
         self.mark_dirty();
     }
+
+    /// Add an unscheduled task straight to a project (from the project panel).
+    pub fn submit_project_task(&mut self, project: &str) {
+        let title = self.new_project_task_title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        self.db.add_unscheduled_task(project, &title);
+        self.new_project_task_title.clear();
+        self.focus_project_task_input = true;
+        self.mark_dirty();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +641,12 @@ impl eframe::App for TrellisApp {
         self.day_panel_rect = None;
         self.notes_drop_rect = None;
         self.trash_rect = None;
+        self.category_rects.clear();
+        self.project_rects.clear();
+        self.week_chip_rects.clear();
+        self.day_task_rects.clear();
+        self.project_task_rects.clear();
+        self.note_rects.clear();
         if self
             .task_popup
             .as_ref()
@@ -642,6 +698,7 @@ impl eframe::App for TrellisApp {
         self.preview_modal(&ctx);
         self.handle_note_drag(&ctx);
         self.handle_project_drag(&ctx);
+        self.handle_category_drag(&ctx);
         self.handle_drag(&ctx);
         // A negative expiry means "start the toast now" (used by actions that have no ctx).
         if let Some((_, until)) = &mut self.toast {

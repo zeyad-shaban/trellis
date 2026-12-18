@@ -69,6 +69,19 @@ fn drop_highlight(ctx: &egui::Context, rect: egui::Rect, color: Color32, salt: &
     );
 }
 
+fn drop_line(ctx: &egui::Context, x0: f32, x1: f32, y: f32, color: Color32, salt: &str) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique(salt),
+    ));
+    painter.line_segment(
+        [pos2(x0, y), pos2(x1, y)],
+        Stroke::new(2.5, color),
+    );
+    painter.circle_filled(pos2(x0, y), 3.0, color);
+    painter.circle_filled(pos2(x1, y), 3.0, color);
+}
+
 impl TrellisApp {
     fn pick_value(&self, t: &PickTarget) -> Option<NaiveDate> {
         match t {
@@ -331,8 +344,8 @@ impl TrellisApp {
         )
     }
 
-    /// While dragging a note: highlight the day under the pointer and turn the
-    /// note into a task on release (with a time slot when dropped on the Day timeline).
+    /// While dragging a note: highlight a sibling note (reorder), a day (convert
+    /// to task), or the trash zone (delete). Alt copies instead of moving.
     pub fn handle_note_drag(&mut self, ctx: &egui::Context) {
         let Some(drag) = self.note_drag.clone() else {
             return;
@@ -351,13 +364,46 @@ impl TrellisApp {
                 .filter(|r| r.contains(p))
                 .map(|r| (p, r))
         });
-        let target = if trash.is_some() {
+        let drag_meta = self
+            .db
+            .notes
+            .iter()
+            .find(|n| n.id == drag.note)
+            .map(|n| (n.project.clone(), n.parent.clone()));
+        let note_target = if trash.is_none() {
+            pointer.and_then(|p| {
+                let (project, parent) = drag_meta.as_ref()?;
+                self.note_rects
+                    .iter()
+                    .find(|(nid, nparent, nproject, r)| {
+                        nid != &drag.note
+                            && nproject == project
+                            && nparent == parent
+                            && r.contains(p)
+                    })
+                    .map(|(nid, _, _, r)| (nid.clone(), *r))
+            })
+        } else {
+            None
+        };
+        let target = if trash.is_some() || note_target.is_some() {
             None
         } else {
             pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)))
         };
 
-        if let Some((_, _, rect)) = target {
+        if let Some((_, rect)) = &note_target {
+            let after = pointer.map(|p| p.y > rect.center().y).unwrap_or(false);
+            let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+            drop_line(
+                ctx,
+                rect.left() + 8.0,
+                rect.right() - 8.0,
+                y,
+                drag.color,
+                "note_reorder_line",
+            );
+        } else if let Some((_, _, rect)) = target {
             drop_highlight(ctx, rect, drag.color, "note_drop_target");
         }
         if let Some(p) = pointer {
@@ -379,9 +425,15 @@ impl TrellisApp {
                         self.focus_note = None;
                     }
                     self.toast = Some((
-                        format!("Deleted note · {label} · Ctrl+Z to undo"),
+                        format!("Deleted note - {label} - Ctrl+Z to undo"),
                         now_time(ctx) + 2.8,
                     ));
+                    self.mark_dirty();
+                }
+            } else if let Some((tid, trect)) = note_target {
+                let after = pointer.map(|p| p.y > trect.center().y).unwrap_or(false);
+                if self.db.move_note_relative(&drag.note, &tid, after) {
+                    self.toast = Some(("Note reordered".into(), now_time(ctx) + 1.6));
                     self.mark_dirty();
                 }
             } else if let Some((p, day, _)) = target {
@@ -423,16 +475,23 @@ impl TrellisApp {
                         .find(|t| t.id == task_id)
                         .map(|t| t.title.clone())
                         .unwrap_or_default();
+                    if copy && !title.is_empty() {
+                        self.push_undo(DeleteUndo::CreatedTask {
+                            label: title.clone(),
+                            ids: vec![task_id.clone()],
+                        });
+                    }
                     let when = match time {
                         Some(t) => format!("{} {}", short_date(day), format_time(t)),
                         None => short_date(day),
                     };
+                    let tail = if copy { " - Ctrl+Z to undo" } else { "" };
                     self.toast = Some((
                         format!(
-                            "{} on {when} · {title}",
+                            "{} on {when} - {title}{tail}",
                             if copy { "Task copied" } else { "Task created" }
                         ),
-                        now_time(ctx) + 2.2,
+                        now_time(ctx) + 2.4,
                     ));
                     self.anchor = day;
                     self.task_popup = None;
@@ -443,7 +502,8 @@ impl TrellisApp {
         }
     }
 
-    /// While dragging a project in the sidebar: highlight the target category.
+    /// While dragging a project in the sidebar: reorder next to another project,
+    /// move to another category, or drop on trash to delete.
     pub fn handle_project_drag(&mut self, ctx: &egui::Context) {
         let Some(drag) = self.project_drag.clone() else {
             return;
@@ -462,20 +522,43 @@ impl TrellisApp {
                 .filter(|r| r.contains(p))
                 .map(|r| (p, r))
         });
-        let target = if trash.is_some() {
+        let project_target = if trash.is_none() {
+            pointer.and_then(|p| {
+                self.project_rects
+                    .iter()
+                    .find(|(pid, _, r)| pid != &drag.project && r.contains(p))
+                    .map(|(pid, cat, r)| (pid.clone(), cat.clone(), *r))
+            })
+        } else {
+            None
+        };
+        let category_target = if trash.is_some() || project_target.is_some() {
             None
         } else {
             pointer.and_then(|p| {
                 self.category_rects
                     .iter()
                     .find(|(_, r)| r.contains(p))
-                    .map(|(c, r)| (p, c.clone(), *r))
+                    .map(|(c, r)| (c.clone(), *r))
             })
         };
-        if let Some((_, cat_id, rect)) = &target {
+
+        if let Some((_, _, rect)) = &project_target {
+            let after = pointer.map(|p| p.y > rect.center().y).unwrap_or(false);
+            let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+            drop_line(
+                ctx,
+                rect.left() + 2.0,
+                rect.right() - 2.0,
+                y,
+                drag.color,
+                "project_reorder_line",
+            );
+        } else if let Some((_, rect)) = &category_target {
             let c = self
                 .db
-                .category(cat_id)
+                .project(&drag.project)
+                .and_then(|p| self.db.category(&p.category))
                 .map(category_color)
                 .unwrap_or(ACCENT);
             drop_highlight(ctx, *rect, c, "project_drop_target");
@@ -483,6 +566,7 @@ impl TrellisApp {
         if let Some(p) = pointer {
             drag_ghost(ctx, p, &drag.name, drag.color, "project_drag_ghost", false);
         }
+
         if !ctx.input(|i| i.pointer.primary_down()) {
             if trash.is_some() {
                 if let Some(undo) = self.db.take_project(&drag.project) {
@@ -503,36 +587,117 @@ impl TrellisApp {
                         }
                     }
                     self.toast = Some((
-                        format!("Deleted project · {label} · Ctrl+Z to undo"),
+                        format!("Deleted project - {label} - Ctrl+Z to undo"),
                         now_time(ctx) + 2.8,
                     ));
                     self.mark_dirty();
                 }
-            } else if let Some((_, cat, _)) = target {
-                let current = self.db.project(&drag.project).map(|p| p.category.clone());
-                if current.as_deref() != Some(cat.as_str()) {
-                    if let Some(p) = self.db.project_mut(&drag.project) {
-                        p.category = cat.clone();
-                    }
+            } else if let Some((target_pid, target_cat, _)) = project_target {
+                let after = pointer
+                    .map(|p| {
+                        self.project_rects
+                            .iter()
+                            .find(|(pid, _, _)| pid == &target_pid)
+                            .map_or(false, |(_, _, r)| p.y > r.center().y)
+                    })
+                    .unwrap_or(false);
+                if self
+                    .db
+                    .move_project_relative(&drag.project, &target_pid, after)
+                {
+                    let cat_name = self
+                        .db
+                        .category(&target_cat)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                    self.toast = Some((
+                        format!("Moved {} in {}", drag.name, cat_name),
+                        now_time(ctx) + 2.0,
+                    ));
+                    self.mark_dirty();
+                }
+            } else if let Some((cat, _)) = category_target {
+                let old_cat = self
+                    .db
+                    .project(&drag.project)
+                    .map(|p| p.category.clone());
+                if self
+                    .db
+                    .move_project_to_category_end(&drag.project, &cat)
+                {
                     let cat_name = self
                         .db
                         .category(&cat)
                         .map(|c| c.name.clone())
                         .unwrap_or_default();
+                    let msg = if old_cat.as_deref() == Some(cat.as_str()) {
+                        format!("Reordered {}", drag.name)
+                    } else {
+                        format!("Moved {} to {}", drag.name, cat_name)
+                    };
+                    self.toast = Some((msg, now_time(ctx) + 2.0));
+                    self.mark_dirty();
+                }
+            }
+            self.project_drag = None;
+        }
+    }
+
+    /// While dragging a category grip: reorder categories in the sidebar.
+    pub fn handle_category_drag(&mut self, ctx: &egui::Context) {
+        let Some(drag) = self.category_drag.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.category_drag = None;
+            return;
+        }
+        let pointer = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let target = pointer.and_then(|p| {
+            self.category_rects
+                .iter()
+                .find(|(cid, r)| cid != &drag.category && r.contains(p))
+                .map(|(cid, r)| (cid.clone(), *r))
+        });
+        if let Some((_, rect)) = &target {
+            let after = pointer.map(|p| p.y > rect.center().y).unwrap_or(false);
+            let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+            drop_line(
+                ctx,
+                rect.left() + 4.0,
+                rect.right() - 4.0,
+                y,
+                drag.color,
+                "category_reorder_line",
+            );
+        }
+        if let Some(p) = pointer {
+            drag_ghost(ctx, p, &drag.name, drag.color, "category_drag_ghost", false);
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some((tid, rect)) = target {
+                let after = pointer
+                    .map(|p| p.y > rect.center().y)
+                    .unwrap_or(false);
+                if self.db.move_category_relative(&drag.category, &tid, after) {
                     self.toast = Some((
-                        format!("Moved {} to {}", drag.name, cat_name),
+                        format!("Reordered category - {}", drag.name),
                         now_time(ctx) + 2.0,
                     ));
                     self.mark_dirty();
                 }
             }
-            let _ = drag.from;
-            self.project_drag = None;
+            self.category_drag = None;
         }
     }
 
-    /// While dragging a task (calendar chip or checklist row): highlight a day,
-    /// the Day timeline grid, or the notes panel. Alt duplicates instead of moving.
+    /// While dragging a task (calendar chip, checklist row, or project task):
+    /// reorder next to another task, reschedule on a day, drop on the Day timeline,
+    /// convert to a note on the notes panel, or delete in trash. Alt duplicates.
     pub fn handle_drag(&mut self, ctx: &egui::Context) {
         let Some(drag) = self.drag.clone() else {
             return;
@@ -553,12 +718,60 @@ impl TrellisApp {
                 .filter(|r| r.contains(p))
                 .map(|r| (p, r))
         });
-        let day_target = if trash.is_some() {
+        let dragged = self
+            .db
+            .tasks
+            .iter()
+            .find(|t| t.id == drag.task)
+            .cloned();
+
+        // Reorder target: hovering another task chip / checklist row / project task row.
+        let reorder: Option<(Id, Option<NaiveDate>, egui::Rect, bool)> =
+            if trash.is_some() || alt {
             None
         } else {
-            pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)))
+            pointer.and_then(|p| {
+                let dragged = dragged.as_ref()?;
+                if let Some((day, tid, r)) = self
+                    .week_chip_rects
+                    .iter()
+                    .find(|(_, tid, r)| tid != &drag.task && r.contains(p))
+                {
+                    if dragged.is_repeating() && drag.from != Some(*day) {
+                        return None;
+                    }
+                    return Some((tid.clone(), Some(*day), *r, p.y > r.center().y));
+                }
+                if let Some((tid, r)) = self
+                    .day_task_rects
+                    .iter()
+                    .find(|(tid, r)| tid != &drag.task && r.contains(p))
+                {
+                    if dragged.is_repeating() && drag.from != Some(self.anchor) {
+                        return None;
+                    }
+                    return Some((tid.clone(), Some(self.anchor), *r, p.y > r.center().y));
+                }
+                if let Some((tid, r)) = self
+                    .project_task_rects
+                    .iter()
+                    .find(|(tid, r)| tid != &drag.task && r.contains(p))
+                {
+                    let target_project = self
+                        .db
+                        .tasks
+                        .iter()
+                        .find(|t| &t.id == tid)
+                        .map(|t| t.project.clone());
+                    if target_project == Some(dragged.project.clone()) {
+                        return Some((tid.clone(), None, *r, p.y > r.center().y));
+                    }
+                }
+                None
+            })
         };
-        let notes_target = if trash.is_some() {
+
+        let notes_target = if trash.is_some() || reorder.is_some() {
             None
         } else {
             pointer.and_then(|p| {
@@ -568,10 +781,25 @@ impl TrellisApp {
                     .map(|(pid, r)| (p, pid.clone(), *r))
             })
         };
+        let day_target = if trash.is_some() || reorder.is_some() || notes_target.is_some() {
+            None
+        } else {
+            pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)))
+        };
 
-        if let Some((p, d, rect)) = day_target {
+        if let Some((_, _, rect, after)) = &reorder {
+            let y = if *after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+            drop_line(
+                ctx,
+                rect.left() + 4.0,
+                rect.right() - 4.0,
+                y,
+                drag.color,
+                "task_reorder_line",
+            );
+        } else if let Some((p, d, rect)) = day_target {
             let drop_time = self.timeline_slot_at(p);
-            if d != drag.from || drop_time.is_some() {
+            if drag.from != Some(d) || drop_time.is_some() {
                 drop_highlight(ctx, rect, drag.color, "drag_overlay");
             }
         } else if let Some((_, _, rect)) = notes_target {
@@ -593,20 +821,41 @@ impl TrellisApp {
                         }
                     }
                     self.toast = Some((
-                        format!("Deleted task · {label} · Ctrl+Z to undo"),
+                        format!("Deleted task - {label} - Ctrl+Z to undo"),
                         now_time(ctx) + 2.8,
                     ));
                     self.mark_dirty();
                 }
+            } else if let Some((target_id, target_day, _, after)) = reorder {
+                if self.db.move_task_relative(&drag.task, &target_id, after) {
+                    if let Some(day) = target_day {
+                        if let Some(i) = self.db.task_index(&drag.task) {
+                            if !self.db.tasks[i].is_repeating() {
+                                self.db.tasks[i].start = Some(day);
+                            }
+                        }
+                        self.anchor = day;
+                    }
+                    self.toast = Some(("Task reordered".into(), now_time(ctx) + 1.6));
+                    self.mark_dirty();
+                }
             } else if let Some((_, notes_pid, _)) = notes_target {
                 let keep_task = alt;
-                if let Some(note) = self.db.task_to_note(&drag.task, Some(&notes_pid), keep_task) {
+                if let Some(note) =
+                    self.db.task_to_note(&drag.task, Some(&notes_pid), keep_task)
+                {
+                    if keep_task {
+                        self.push_undo(DeleteUndo::CreatedNote {
+                            label: note.title.clone(),
+                            ids: vec![note.id.clone()],
+                        });
+                    }
                     let msg = if keep_task {
-                        format!("Note copied · {}", note.title)
+                        format!("Note copied - {} - Ctrl+Z to undo", note.title)
                     } else {
-                        format!("Task turned into note · {}", note.title)
+                        format!("Task turned into note - {}", note.title)
                     };
-                    self.toast = Some((msg, now_time(ctx) + 2.2));
+                    self.toast = Some((msg, now_time(ctx) + 2.4));
                     if !keep_task {
                         if let Some(p) = &self.task_popup {
                             if p.task == drag.task {
@@ -618,14 +867,9 @@ impl TrellisApp {
                 }
             } else if let Some((p, d, _)) = day_target {
                 let drop_time = self.timeline_slot_at(p);
-                let repeating = self
-                    .db
-                    .tasks
-                    .iter()
-                    .find(|t| t.id == drag.task)
-                    .map(|t| t.is_repeating())
-                    .unwrap_or(false);
-                let should_act = d != drag.from || drop_time.is_some();
+                let repeating = dragged.as_ref().map_or(false, |t| t.is_repeating());
+                let day_changed = drag.from != Some(d);
+                let should_act = day_changed || drop_time.is_some();
                 if should_act && (!repeating || drop_time.is_some() || alt) {
                     if alt {
                         let created = self.db.duplicate_task_on(
@@ -633,13 +877,26 @@ impl TrellisApp {
                             Some(d),
                             drop_time.map(Some),
                         );
-                        if created.is_some() {
+                        if let Some(id) = created {
+                            let title = self
+                                .db
+                                .tasks
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            self.push_undo(DeleteUndo::CreatedTask {
+                                label: title.clone(),
+                                ids: vec![id],
+                            });
                             let when = match drop_time {
                                 Some(t) => format!("{} {}", short_date(d), format_time(t)),
                                 None => short_date(d),
                             };
-                            self.toast =
-                                Some((format!("Task copied to {when}"), now_time(ctx) + 2.0));
+                            self.toast = Some((
+                                format!("Task copied to {when} - Ctrl+Z to undo"),
+                                now_time(ctx) + 2.4,
+                            ));
                         }
                     } else if let Some(i) = self.db.task_index(&drag.task) {
                         if repeating {
@@ -693,6 +950,7 @@ impl TrellisApp {
         if self.drag.is_some()
             || self.note_drag.is_some()
             || self.project_drag.is_some()
+            || self.category_drag.is_some()
             || self.time_drag.is_some()
         {
             return; // a drag handles its own Esc
