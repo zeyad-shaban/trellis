@@ -44,6 +44,8 @@ pub struct DragState {
     pub from: Option<NaiveDate>,
     pub title: String,
     pub color: Color32,
+    /// All tasks being dragged together (the primary task plus any Ctrl+click selection).
+    pub group: Vec<Id>,
 }
 
 /// Dragging a note onto the calendar turns it into a task.
@@ -172,6 +174,7 @@ pub struct TrellisApp {
     pub selected_project: Option<Id>,
     pub last_project: Option<Id>,
     pub day_h: Option<f32>,
+    pub day_panel_collapsed: bool,
     pub week_scroll_anchor: bool,
     /// Calendar zoom factor (1.0 = default). Ctrl+scroll over the calendar changes it.
     pub calendar_zoom: f32,
@@ -191,6 +194,8 @@ pub struct TrellisApp {
     pub day_task_rects: Vec<(Id, egui::Rect)>,
     pub project_task_rects: Vec<(Id, egui::Rect)>,
     pub note_rects: Vec<(Id, Option<Id>, Id, egui::Rect)>,
+    /// Tasks Ctrl+clicked for a multi-task action (e.g. drag them to trash together).
+    pub selected_tasks: HashSet<Id>,
     pub notes_drop_rect: Option<(Id, egui::Rect)>,
     pub trash_rect: Option<egui::Rect>,
     pub undo_stack: Vec<DeleteUndo>,
@@ -373,6 +378,7 @@ impl TrellisApp {
             last_project: demo_project.clone(),
             capture_project: demo_project,
             day_h: None,
+            day_panel_collapsed: false,
             week_scroll_anchor: true,
             calendar_zoom: 1.0,
             zoom_hud_until: 0.0,
@@ -389,6 +395,7 @@ impl TrellisApp {
             day_task_rects: Vec::new(),
             project_task_rects: Vec::new(),
             note_rects: Vec::new(),
+            selected_tasks: HashSet::new(),
             notes_drop_rect: None,
             trash_rect: None,
             undo_stack: Vec::new(),
@@ -564,6 +571,16 @@ impl TrellisApp {
             done: row.done,
             tag,
             draggable: true,
+            selected: false,
+        }
+    }
+
+    /// Toggle a task's membership in the Ctrl+click multi-selection.
+    pub fn toggle_task_selection(&mut self, id: &str) {
+        if !self.selected_tasks.remove(id) {
+            if self.db.task_index(id).is_some() {
+                self.selected_tasks.insert(id.to_string());
+            }
         }
     }
 
@@ -628,11 +645,23 @@ impl TrellisApp {
             .project(&t.project)
             .map(|p| project_color(p.color))
             .unwrap_or(ACCENT);
+        // Dragging a task that is part of a Ctrl+click selection moves the whole selection.
+        let group: Vec<Id> = if self.selected_tasks.contains(id) && self.selected_tasks.len() > 1 {
+            self.db
+                .tasks
+                .iter()
+                .filter(|t| self.selected_tasks.contains(&t.id))
+                .map(|t| t.id.clone())
+                .collect()
+        } else {
+            vec![t.id.clone()]
+        };
         self.drag = Some(DragState {
             task: t.id.clone(),
             from,
             title: t.title.clone(),
             color,
+            group,
         });
     }
 
@@ -681,6 +710,10 @@ impl eframe::App for TrellisApp {
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty {
             self.save_now();
         }
+
+        // Drop stale selection (task may have been deleted).
+        self.selected_tasks
+            .retain(|id| self.db.tasks.iter().any(|t| &t.id == id));
 
         // Drop stale selection (project may have been deleted).
         if let Some(id) = &self.selected_project {
@@ -972,7 +1005,10 @@ impl TrellisApp {
         let total_h = area.height();
         let default_day_h = (total_h * 0.40).clamp(236.0, 330.0);
         let max_day_h = (total_h - 200.0).max(170.0);
-        let day_h = self.day_h.unwrap_or(default_day_h).clamp(170.0, max_day_h);
+        let expanded_day_h = self.day_h.unwrap_or(default_day_h).clamp(170.0, max_day_h);
+        let collapsed = self.day_panel_collapsed;
+        const COLLAPSED_H: f32 = 40.0;
+        let day_h = if collapsed { COLLAPSED_H } else { expanded_day_h };
         let cal_h = (total_h - day_h - 10.0).max(120.0);
 
         // Explicit rects: a scope_builder child must not disturb the panel's layout cursor.
@@ -984,7 +1020,11 @@ impl TrellisApp {
         let dp_rect = egui::Rect::from_min_max(pos2(area.left(), sp_rect.bottom()), area.max);
 
         self.day_rects.clear();
-        self.day_panel_rect = Some((self.anchor, dp_rect));
+        self.day_panel_rect = if collapsed {
+            None
+        } else {
+            Some((self.anchor, dp_rect))
+        };
 
         // Ctrl+scroll / pinch over the calendar zooms the current view.
         let ctx = ui.ctx().clone();
@@ -1027,24 +1067,27 @@ impl TrellisApp {
         );
         self.calendar_zoom_hud(&ctx, cal_rect);
 
-        // Splitter handle
-        let sp_resp = ui.interact(sp_rect, ui.scope_id().with("splitter"), Sense::drag());
-        if sp_resp.hovered() || sp_resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        // Splitter handle (hidden while the day panel is collapsed to its title bar).
+        if !collapsed {
+            let sp_resp = ui.interact(sp_rect, ui.scope_id().with("splitter"), Sense::drag());
+            if sp_resp.hovered() || sp_resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if sp_resp.dragged() {
+                self.day_h = Some((expanded_day_h - sp_resp.drag_delta().y).clamp(170.0, max_day_h));
+            }
+            let pill = egui::Rect::from_center_size(sp_rect.center(), vec2(46.0, 3.0));
+            let a = if sp_resp.hovered() || sp_resp.dragged() {
+                1.0
+            } else {
+                0.5
+            };
+            ui.painter()
+                .rect_filled(pill, CornerRadius::same(2), alpha(BORDER_HI, (255.0 * a) as u8));
         }
-        if sp_resp.dragged() {
-            self.day_h = Some((day_h - sp_resp.drag_delta().y).clamp(170.0, max_day_h));
-        }
-        let pill = egui::Rect::from_center_size(sp_rect.center(), vec2(46.0, 3.0));
-        let a = if sp_resp.hovered() || sp_resp.dragged() {
-            1.0
-        } else {
-            0.5
-        };
-        ui.painter()
-            .rect_filled(pill, CornerRadius::same(2), alpha(BORDER_HI, (255.0 * a) as u8));
 
         // Day checklist panel
+        let dp_margin_y = if collapsed { 6 } else { 14 };
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(dp_rect)
@@ -1054,11 +1097,11 @@ impl TrellisApp {
                 Frame::NONE
                     .fill(PANEL)
                     .corner_radius(14)
-                    .inner_margin(14)
+                    .inner_margin(Margin::symmetric(14, dp_margin_y))
                     .stroke(Stroke::new(1.0, BORDER))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.set_min_height((dp_rect.height() - 28.0).max(0.0));
+                        ui.set_min_height((dp_rect.height() - dp_margin_y as f32 * 2.0).max(0.0));
                         self.day_panel(ui);
                     });
             },

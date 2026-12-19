@@ -71,6 +71,8 @@ impl TrellisApp {
         let mut pending_toggle: Option<String> = None;
         let mut pending_popup: Option<(String, Pos2)> = None;
         let mut pending_time_drag: Option<(String, bool)> = None;
+        let mut pending_select_task: Option<String> = None;
+        let select_mod = ui.ctx().input(|i| i.modifiers.command || i.modifiers.ctrl);
 
         Frame::NONE
             .fill(mix(PANEL, CARD, 0.35))
@@ -93,9 +95,12 @@ impl TrellisApp {
                             let mut info = Self::chip_info_for(row, today, true);
                             // Repeating habits can also be dragged onto the timeline to get a time.
                             info.draggable = true;
+                            info.selected = self.selected_tasks.contains(&row.id);
                             let alt = ui.ctx().input(|i| i.modifiers.alt);
                             let cr = chip(ui, &info, None, 232.0, 22.0);
-                            if cr.toggled {
+                            if cr.response.clicked() && select_mod {
+                                pending_select_task = Some(row.id.clone());
+                            } else if cr.toggled {
                                 pending_toggle = Some(row.id.clone());
                             } else if cr.response.clicked() {
                                 pending_popup = Some((
@@ -112,6 +117,9 @@ impl TrellisApp {
             });
 
         let ctx = ui.ctx().clone();
+        if let Some(id) = pending_select_task {
+            self.toggle_task_selection(&id);
+        }
         if let Some(id) = pending_toggle {
             self.toggle_task(&id, day);
         }
@@ -119,7 +127,9 @@ impl TrellisApp {
             self.open_task_popup(&id, pos, &ctx);
         }
         if let Some((id, alt)) = pending_time_drag {
-            if let Some(i) = self.db.task_index(&id) {
+            if !alt && self.selected_tasks.contains(&id) && self.selected_tasks.len() > 1 {
+                self.start_drag(&id, Some(day));
+            } else if let Some(i) = self.db.task_index(&id) {
                 let task_id = if alt {
                     self.db
                         .duplicate_task_on(&id, Some(day), None)
@@ -141,6 +151,8 @@ impl TrellisApp {
 
         ui.add_space(4.0);
         let mut timeline_snapshot: Option<DayTimeline> = None;
+        let mut pending_block_select: Option<String> = None;
+        let mut pending_group_drag: Option<(String, Option<NaiveDate>)> = None;
         let available_h = ui.available_height().max(80.0);
 
         ScrollArea::vertical()
@@ -253,16 +265,31 @@ impl TrellisApp {
                         mix(CARD, color, 0.22)
                     };
                     let fill = mix(base, mix(CARD, color, 0.38), hover);
+                    let is_selected = self.selected_tasks.contains(&row.id);
+                    let fill = if is_selected {
+                        mix(fill, ACCENT, 0.18)
+                    } else {
+                        fill
+                    };
                     ui.painter().rect_filled(block, CornerRadius::same(7), fill);
-                    ui.painter().rect_stroke(
-                        block,
-                        CornerRadius::same(7),
-                        Stroke::new(
-                            1.0,
-                            alpha(color, if resp.dragged() { 220 } else { 130 }),
-                        ),
-                        StrokeKind::Inside,
-                    );
+                    if is_selected {
+                        ui.painter().rect_stroke(
+                            block,
+                            CornerRadius::same(7),
+                            Stroke::new(2.0, alpha(ACCENT, 235)),
+                            StrokeKind::Inside,
+                        );
+                    } else {
+                        ui.painter().rect_stroke(
+                            block,
+                            CornerRadius::same(7),
+                            Stroke::new(
+                                1.0,
+                                alpha(color, if resp.dragged() { 220 } else { 130 }),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                    }
                     ui.painter().rect_filled(
                         Rect::from_min_size(block.min, vec2(3.5, block.height())),
                         CornerRadius::same(2),
@@ -354,7 +381,9 @@ impl TrellisApp {
                         });
                     }
                     if resp.clicked() {
-                        if let Some(p) = pointer {
+                        if ui.ctx().input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                            pending_block_select = Some(row.id.clone());
+                        } else if let Some(p) = pointer {
                             if p.x <= block.left() + 25.0 && block.contains(p) {
                                 block_toggle = Some(row.id.clone());
                             } else {
@@ -394,7 +423,12 @@ impl TrellisApp {
                 }
 
                 if let Some((id, mode, grab, alt)) = start_time_drag {
-                    if let Some(i) = self.db.task_index(&id) {
+                    if !alt
+                        && self.selected_tasks.contains(&id)
+                        && self.selected_tasks.len() > 1
+                    {
+                        pending_group_drag = Some((id, Some(day)));
+                    } else if let Some(i) = self.db.task_index(&id) {
                         let orig_time = self.db.tasks[i].time;
                         let orig_len = self.db.tasks[i].duration_min.max(15);
                         let task_id = if alt {
@@ -438,6 +472,12 @@ impl TrellisApp {
                 timeline_snapshot = Some(timeline);
             });
 
+        if let Some(id) = pending_block_select {
+            self.toggle_task_selection(&id);
+        }
+        if let Some((id, from)) = pending_group_drag {
+            self.start_drag(&id, from);
+        }
         self.day_timeline = timeline_snapshot;
         if let Some(t) = timeline_snapshot {
             let visible = t.grid_rect.intersect(t.clip_rect);
@@ -600,7 +640,6 @@ impl TrellisApp {
         {
             popup.project = self.db.projects.first().map(|p| p.id.clone());
         }
-        let nested_popup_open = ctx.any_popup_open() || self.date_pick.is_some();
         let mut close = false;
         let mut submit = false;
         let opened = popup.opened;
@@ -746,10 +785,11 @@ impl TrellisApp {
                     });
             });
         let popup_rect = area.response.rect;
+        let nested_popup_open = ctx.any_popup_open() || self.date_pick.is_some();
         let now = crate::now_time(ctx);
         let mut dismiss = false;
         if now > opened + 0.08 {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !nested_popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 dismiss = true;
             }
             if !nested_popup_open && ctx.input(|i| i.pointer.any_pressed()) {
@@ -849,6 +889,7 @@ impl TrellisApp {
                     if let Some(undo) = self.db.take_task(&task_id) {
                         let label = undo.label();
                         self.push_undo(undo);
+                        self.selected_tasks.remove(&task_id);
                         self.toast = Some((
                             format!("Deleted task · {label} · Ctrl+Z to undo"),
                             crate::now_time(ctx) + 2.8,

@@ -522,9 +522,15 @@ impl TrellisApp {
         );
         let tx = trash_rect.left() + 38.0;
         let max_w = (trash_rect.right() - tx - 8.0).max(40.0);
+        let drag_count = self.drag.as_ref().map_or(0, |d| d.group.len());
+        let title = if drag_count > 1 {
+            format!("Drop to delete {drag_count} tasks")
+        } else {
+            "Drag here to delete".to_string()
+        };
         text_at(
             ui,
-            "Drag here to delete",
+            &title,
             pos2(tx, trash_rect.center().y - 15.0),
             11.8,
             mix(MUTED, Color32::from_rgb(0xff, 0xd6, 0xdc), hot_t),
@@ -541,8 +547,9 @@ impl TrellisApp {
         if hot {
             ui.ctx().set_cursor_icon(CursorIcon::Default);
         }
-        let _ = trash_resp
-            .on_hover_text("Drop a project, task, or note here to delete it. Press Ctrl+Z to undo.");
+        let _ = trash_resp.on_hover_text(
+            "Drop a project, task, or note here to delete it. Ctrl+click tasks to select several, then drag them here together. Press Ctrl+Z to undo.",
+        );
 
         if let Some((id, name)) = start_rename {
             self.renaming_category = Some(id);

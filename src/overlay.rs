@@ -707,7 +707,8 @@ impl TrellisApp {
             self.drag = None;
             return;
         }
-        let alt = ctx.input(|i| i.modifiers.alt);
+        let group_drag = drag.group.len() > 1;
+        let alt = ctx.input(|i| i.modifiers.alt) && !group_drag;
         let pointer = ctx.input(|i| {
             i.pointer
                 .interact_pos()
@@ -727,7 +728,7 @@ impl TrellisApp {
 
         // Reorder target: hovering another task chip / checklist row / project task row.
         let reorder: Option<(Id, Option<NaiveDate>, egui::Rect, bool)> =
-            if trash.is_some() || alt {
+            if trash.is_some() || alt || group_drag {
             None
         } else {
             pointer.and_then(|p| {
@@ -771,7 +772,7 @@ impl TrellisApp {
             })
         };
 
-        let notes_target = if trash.is_some() || reorder.is_some() {
+        let notes_target = if trash.is_some() || reorder.is_some() || group_drag {
             None
         } else {
             pointer.and_then(|p| {
@@ -781,7 +782,8 @@ impl TrellisApp {
                     .map(|(pid, r)| (p, pid.clone(), *r))
             })
         };
-        let day_target = if trash.is_some() || reorder.is_some() || notes_target.is_some() {
+        let day_target =
+            if trash.is_some() || reorder.is_some() || notes_target.is_some() || group_drag {
             None
         } else {
             pointer.and_then(|p| self.drop_target_at(p).map(|(d, r)| (p, d, r)))
@@ -807,25 +809,43 @@ impl TrellisApp {
         }
 
         if let Some(p) = pointer {
-            drag_ghost(ctx, p, &drag.title, drag.color, "drag_ghost", true);
+            if group_drag {
+                let label = if trash.is_some() {
+                    format!("Delete {} tasks", drag.group.len())
+                } else {
+                    format!("{} tasks", drag.group.len())
+                };
+                drag_ghost(ctx, p, &label, drag.color, "drag_ghost", false);
+            } else {
+                drag_ghost(ctx, p, &drag.title, drag.color, "drag_ghost", true);
+            }
         }
 
         if !ctx.input(|i| i.pointer.primary_down()) {
             if trash.is_some() {
-                if let Some(undo) = self.db.take_task(&drag.task) {
+                let ids = drag.group.clone();
+                if let Some(undo) = self.db.take_tasks(&ids) {
+                    let n = ids.len();
                     let label = undo.label();
                     self.push_undo(undo);
+                    for id in &ids {
+                        self.selected_tasks.remove(id);
+                    }
                     if let Some(p) = &self.task_popup {
-                        if p.task == drag.task {
+                        if ids.contains(&p.task) {
                             self.task_popup = None;
                         }
                     }
-                    self.toast = Some((
-                        format!("Deleted task - {label} - Ctrl+Z to undo"),
-                        now_time(ctx) + 2.8,
-                    ));
+                    let msg = if n > 1 {
+                        format!("Deleted {n} tasks - Ctrl+Z to undo")
+                    } else {
+                        format!("Deleted task - {label} - Ctrl+Z to undo")
+                    };
+                    self.toast = Some((msg, now_time(ctx) + 2.8));
                     self.mark_dirty();
                 }
+            } else if group_drag {
+                // A multi-task selection can only be dropped on the trash.
             } else if let Some((target_id, target_day, _, after)) = reorder {
                 if self.db.move_task_relative(&drag.task, &target_id, after) {
                     if let Some(day) = target_day {
@@ -857,6 +877,7 @@ impl TrellisApp {
                     };
                     self.toast = Some((msg, now_time(ctx) + 2.4));
                     if !keep_task {
+                        self.selected_tasks.remove(&drag.task);
                         if let Some(p) = &self.task_popup {
                             if p.task == drag.task {
                                 self.task_popup = None;
@@ -984,6 +1005,10 @@ impl TrellisApp {
                 i.key_pressed(Key::Escape),
             )
         });
+        if esc && !self.selected_tasks.is_empty() {
+            self.selected_tasks.clear();
+            return;
+        }
         if left {
             self.anchor -= Duration::days(1);
             self.week_scroll_anchor = true;

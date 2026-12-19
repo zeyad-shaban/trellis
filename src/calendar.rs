@@ -1,85 +1,139 @@
 //! Calendar views: Day timeline (in day_view.rs), scrollable vertical Week agenda,
-//! and Month grid. Double-clicking a day opens Day view; double-clicking a task opens
-//! its popup. Chips can be ticked, dragged, or Alt-dragged to duplicate.
+//! and Month grid. Tasks can be clicked, ticked, dragged, or Ctrl+clicked to
+//! select several at once (then dragged to the trash together).
 
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::*;
 use crate::TrellisApp;
-use crate::ViewMode;
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin,
     Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 
+/// Height of one day card in Week view (depends only on its task count + zoom).
+fn week_day_height(
+    tasks: &[Task],
+    day: NaiveDate,
+    chip_h: f32,
+    gap_y: f32,
+) -> f32 {
+    let row_count = tasks.iter().filter(|t| t.appears_on(day)).count();
+    (row_count as f32 * (chip_h + gap_y) + 16.0).max(58.0)
+}
+
 impl TrellisApp {
     /// Week view: scrollable day sections with tasks stacked vertically under each other.
-    /// Continues into the next weeks below (dimmed) so upcoming days are visible without
-    /// switching weeks; scroll back up or pick a day to make that week current.
+    /// Continues in both directions (earlier and later weeks) so you can freely scroll up
+    /// or down without being trapped in one week.
     pub fn calendar_week(&mut self, ui: &mut Ui, area: Rect) {
         let today = today();
-        let ws = week_start(self.anchor);
         let ctx = ui.ctx().clone();
         let mut pending_select: Option<NaiveDate> = None;
-        let mut pending_open_day: Option<NaiveDate> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
         let mut pending_toggle: Option<(Id, NaiveDate)> = None;
         let mut pending_drag: Option<(Id, NaiveDate)> = None;
-        const SHOW_WEEKS: i64 = 4;
+        let mut pending_select_task: Option<Id> = None;
 
-        ScrollArea::vertical()
+        // Fixed virtual range: anchored to today's week so clicking a day never shifts
+        // the content under the pointer. The range extends to include the anchor too.
+        const WEEKS_BEFORE: i64 = 104;
+        const WEEKS_AFTER: i64 = 104;
+        const DAY_GAP: f32 = 10.0;
+        const WEEK_GAP: f32 = 18.0;
+
+        let today_ws = week_start(today);
+        let anchor_ws = week_start(self.anchor);
+        let default_first_ws = today_ws - Duration::days(7 * WEEKS_BEFORE);
+        let first_ws = if anchor_ws < default_first_ws {
+            anchor_ws - Duration::days(7 * WEEKS_BEFORE)
+        } else {
+            default_first_ws
+        };
+        let last_ws = today_ws.max(anchor_ws) + Duration::days(7 * WEEKS_AFTER);
+        let week_count = ((last_ws - first_ws).num_days() / 7) as i64 + 1;
+
+        let chip_h = (22.0 * self.calendar_zoom).clamp(16.0, 44.0);
+        let gap_y = (3.0 * self.calendar_zoom).clamp(2.0, 6.0);
+
+        // Find the selected day's top offset so we can jump there only when requested
+        // (Today / arrows / changing week), never on an ordinary day click.
+        let mut anchor_y = 0.0_f32;
+        {
+            let mut y = 0.0_f32;
+            for wi in 0..week_count {
+                if wi > 0 {
+                    y += WEEK_GAP;
+                }
+                let week_base = first_ws + Duration::days(wi * 7);
+                for d in 0..7 {
+                    let day = week_base + Duration::days(d);
+                    if day == self.anchor {
+                        anchor_y = y;
+                    }
+                    y += week_day_height(&self.db.tasks, day, chip_h, gap_y) + DAY_GAP;
+                }
+            }
+        }
+
+        let mut scroll = ScrollArea::vertical()
             .id_salt("week_scroll")
             .max_height(area.height().max(80.0))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(area.width().max(200.0));
-                ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
-                let viewport = ui.clip_rect();
+            .content_margin(egui::Margin::same(0));
+        if self.week_scroll_anchor {
+            scroll = scroll.vertical_scroll_offset(anchor_y.max(0.0));
+        }
 
-                for idx in 0..(SHOW_WEEKS * 7) {
-                    let day = ws + Duration::days(idx);
-                    let in_week = idx < 7;
+        scroll.show_viewport(ui, |ui, viewport| {
+            let width = ui.available_width().max(200.0);
 
-                    if idx > 0 && idx % 7 == 0 {
-                        let width = ui.available_width().max(200.0);
-                        let (sep, _) =
-                            ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-                        let label = format!("LATER - WEEK OF {}", day.format("%b %-d").to_string().to_uppercase());
-                        text_at(
-                            ui,
-                            &label,
-                            pos2(sep.left() + 14.0, sep.center().y - 7.0),
-                            10.0,
-                            FAINT,
-                            sep.width() - 28.0,
-                        );
-                        ui.painter().line_segment(
-                            [
-                                pos2(sep.left() + 14.0, sep.center().y + 6.0),
-                                pos2(sep.right() - 10.0, sep.center().y + 6.0),
-                            ],
-                            Stroke::new(1.0, alpha(BORDER, 170)),
-                        );
+            // Total content height (all weeks laid out; only visible days are painted).
+            let mut total_h = 0.0_f32;
+            for wi in 0..week_count {
+                if wi > 0 {
+                    total_h += WEEK_GAP;
+                }
+                let week_base = first_ws + Duration::days(wi * 7);
+                for d in 0..7 {
+                    total_h +=
+                        week_day_height(&self.db.tasks, week_base + Duration::days(d), chip_h, gap_y)
+                            + DAY_GAP;
+                }
+            }
+            let (_id, content_rect) = ui.allocate_space(vec2(width, total_h.max(1.0)));
+            let origin = content_rect.min;
+            let parent_clip = ui.clip_rect();
+            let vis_min = viewport.min.y - 64.0;
+            let vis_max = viewport.max.y + 64.0;
+            let select_mod = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+
+            let mut y = 0.0_f32;
+            for wi in 0..week_count {
+                if wi > 0 {
+                    y += WEEK_GAP;
+                }
+                let week_base = first_ws + Duration::days(wi * 7);
+
+                for d in 0..7_i64 {
+                    let day = week_base + Duration::days(d);
+                    let section_h = week_day_height(&self.db.tasks, day, chip_h, gap_y);
+                    let day_top = y;
+                    y += section_h + DAY_GAP;
+                    if day_top >= vis_max || day_top + section_h <= vis_min {
+                        continue;
                     }
 
-                    let rows = self.rows_for_day(day);
-                    let chip_h = (22.0 * self.calendar_zoom).clamp(16.0, 44.0);
-                    let gap_y = (3.0 * self.calendar_zoom).clamp(2.0, 6.0);
-                    let section_h =
-                        (rows.len() as f32 * (chip_h + gap_y) + 12.0).max(52.0);
-                    let width = ui.available_width().max(200.0);
-                    let (rect, cell_resp) =
-                        ui.allocate_exact_size(vec2(width, section_h), Sense::click());
-                    let visible_rect = rect.intersect(viewport);
+                    let rect =
+                        Rect::from_min_size(origin + vec2(0.0, day_top), vec2(width, section_h));
+                    let visible_rect = rect.intersect(parent_clip);
                     if visible_rect.is_positive() {
                         self.day_rects.push((day, visible_rect));
                     }
-                    let scroll_anchor = self.week_scroll_anchor && day == self.anchor;
-                    if scroll_anchor {
-                        ui.scroll_to_rect(rect, Some(Align::Min));
-                    }
 
+                    let cell_id = ui.scope_id().with(("week_cell", day));
+                    let cell_resp = ui.interact(rect, cell_id, Sense::click());
                     let is_today = day == today;
                     let selected = day == self.anchor;
                     let hover = ctx.animate_bool_with_time(
@@ -87,50 +141,47 @@ impl TrellisApp {
                         cell_resp.hovered() && self.drag.is_none(),
                         0.12,
                     );
-                    let base = if !in_week {
-                        mix(PANEL, BG, 0.45)
-                    } else if is_today {
-                        mix(PANEL, ACCENT, 0.10)
-                    } else if selected {
-                        mix(PANEL, CARD, 0.55)
+
+                    // Alternate subtle day backgrounds so adjacent days read as separate
+                    // cards (parity is global so Sunday/Monday differ across week breaks).
+                    let alt = (day.num_days_from_ce() & 1) == 0;
+                    let mut base = if alt {
+                        mix(PANEL, CARD, 0.62)
                     } else {
-                        PANEL
+                        mix(PANEL, BG, 0.30)
                     };
-                    let fill = mix(base, CARD, hover * if in_week { 0.8 } else { 0.45 });
+                    if is_today {
+                        base = mix(base, RED, 0.14);
+                    } else if selected {
+                        base = mix(base, ACCENT, 0.13);
+                    }
+                    let fill = mix(base, CARD, hover * 0.72);
                     let radius = CornerRadius::same(12);
                     ui.painter().rect_filled(rect, radius, fill);
-                    if selected {
-                        ui.painter().rect_stroke(
-                            rect,
-                            radius,
-                            Stroke::new(
-                                1.2,
-                                alpha(ACCENT, if in_week { 160 } else { 115 }),
-                            ),
-                            StrokeKind::Inside,
-                        );
-                    }
+                    let border = if is_today {
+                        Stroke::new(1.6, alpha(RED, 190))
+                    } else if selected {
+                        Stroke::new(1.5, alpha(ACCENT, 175))
+                    } else {
+                        Stroke::new(1.0, alpha(BORDER, 170))
+                    };
+                    ui.painter()
+                        .rect_stroke(rect, radius, border, StrokeKind::Inside);
 
                     // Date block on the left.
                     let wd = day.format("%a").to_string().to_uppercase();
-                    let wd_color = if !in_week {
-                        alpha(FAINT, 150)
-                    } else if is_today {
-                        ACCENT
-                    } else {
-                        FAINT
-                    };
+                    let wd_color = if is_today { RED } else { FAINT };
                     text_at(
                         ui,
                         &wd,
-                        pos2(rect.left() + 14.0, rect.top() + 8.0),
+                        pos2(rect.left() + 14.0, rect.top() + 10.0),
                         10.5,
                         wd_color,
                         60.0,
                     );
-                    let day_color = if !in_week {
-                        FAINT
-                    } else if is_today || selected {
+                    let day_color = if is_today {
+                        mix(TEXT, RED, 0.30)
+                    } else if selected {
                         TEXT
                     } else {
                         MUTED
@@ -138,7 +189,7 @@ impl TrellisApp {
                     text_at(
                         ui,
                         &day.day().to_string(),
-                        pos2(rect.left() + 14.0, rect.top() + 21.0),
+                        pos2(rect.left() + 14.0, rect.top() + 23.0),
                         21.0,
                         day_color,
                         60.0,
@@ -146,14 +197,22 @@ impl TrellisApp {
                     let date_w = 74.0;
                     ui.painter().vline(
                         rect.left() + date_w + 6.0,
-                        (rect.top() + 8.0)..=(rect.bottom() - 8.0),
-                        Stroke::new(1.0, alpha(BORDER, if in_week { 255 } else { 150 })),
+                        (rect.top() + 10.0)..=(rect.bottom() - 10.0),
+                        Stroke::new(
+                            1.0,
+                            if is_today {
+                                alpha(RED, 125)
+                            } else {
+                                alpha(BORDER, 200)
+                            },
+                        ),
                     );
 
                     let chips_rect = Rect::from_min_max(
-                        pos2(rect.left() + date_w + 16.0, rect.top() + 5.0),
-                        pos2(rect.right() - 8.0, rect.bottom() - 5.0),
+                        pos2(rect.left() + date_w + 16.0, rect.top() + 8.0),
+                        pos2(rect.right() - 8.0, rect.bottom() - 8.0),
                     );
+                    let rows = self.rows_for_day(day);
                     let mut chip_used = false;
                     if rows.is_empty() {
                         if is_today {
@@ -177,7 +236,7 @@ impl TrellisApp {
                         let mut drag_start: Option<Id> = None;
                         let mut chip_click: Option<(Id, Rect)> = None;
                         let mut chip_toggled: Option<Id> = None;
-                        let parent_clip = ui.clip_rect();
+                        let mut chip_select: Option<Id> = None;
                         ui.scope_builder(
                             UiBuilder::new()
                                 .max_rect(chips_rect)
@@ -188,7 +247,8 @@ impl TrellisApp {
                                 );
                                 ui.spacing_mut().item_spacing = vec2(0.0, gap_y);
                                 for row in &rows {
-                                    let info = Self::chip_info_for(row, today, true);
+                                    let mut info = Self::chip_info_for(row, today, true);
+                                    info.selected = self.selected_tasks.contains(&row.id);
                                     let cr = chip(
                                         ui,
                                         &info,
@@ -203,7 +263,9 @@ impl TrellisApp {
                                             cr.response.rect,
                                         ));
                                     }
-                                    if cr.toggled {
+                                    if cr.response.clicked() && select_mod {
+                                        chip_select = Some(row.id.clone());
+                                    } else if cr.toggled {
                                         chip_toggled = Some(row.id.clone());
                                     } else if cr.response.clicked() {
                                         chip_click = Some((row.id.clone(), cr.response.rect));
@@ -214,32 +276,28 @@ impl TrellisApp {
                                 }
                             },
                         );
-                        if let Some(id) = drag_start {
-                            pending_drag = Some((id, day));
-                        }
-                        if let Some(id) = chip_toggled {
+                        if let Some(id) = chip_select {
+                            pending_select_task = Some(id);
+                            chip_used = true;
+                        } else if let Some(id) = chip_toggled {
                             pending_toggle = Some((id, day));
                             chip_used = true;
-                        }
-                        if let Some((id, crect)) = chip_click {
+                        } else if let Some((id, crect)) = chip_click {
                             pending_popup =
                                 Some((id, crect.left_bottom() + vec2(0.0, 6.0)));
                             chip_used = true;
                         }
+                        if let Some(id) = drag_start {
+                            pending_drag = Some((id, day));
+                        }
                     }
 
-                    if !chip_used {
-                        if cell_resp.double_clicked() {
-                            pending_open_day = Some(day);
-                            pending_select = Some(day);
-                        } else if cell_resp.clicked() {
-                            pending_select = Some(day);
-                        }
-                    } else if pending_popup.is_none() {
+                    if !chip_used && cell_resp.clicked() {
                         pending_select = Some(day);
                     }
                 }
-            });
+            }
+        });
 
         if self.week_scroll_anchor {
             self.week_scroll_anchor = false;
@@ -251,16 +309,12 @@ impl TrellisApp {
         if let Some((id, from)) = pending_drag {
             self.start_drag(&id, Some(from));
         }
-        if let Some(d) = pending_open_day {
+        if let Some(id) = pending_select_task {
+            self.toggle_task_selection(&id);
+        }
+        if let Some(d) = pending_select {
             self.anchor = d;
-            self.week_scroll_anchor = true;
-            self.view = ViewMode::Day;
-            self.task_popup = None;
-        } else if let Some(d) = pending_select {
-            if week_start(d) != ws {
-                self.week_scroll_anchor = true;
-            }
-            self.anchor = d;
+            self.selected_tasks.clear();
         }
         if let Some((id, pos)) = pending_popup {
             self.open_task_popup(&id, pos, &ctx);
@@ -312,10 +366,11 @@ impl TrellisApp {
 
         let grid_top = area.top() + header_h;
         let mut pending_select: Option<NaiveDate> = None;
-        let mut pending_open_day: Option<NaiveDate> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
         let mut pending_toggle: Option<(Id, NaiveDate)> = None;
         let mut pending_drag: Option<(Id, NaiveDate)> = None;
+        let mut pending_select_task: Option<Id> = None;
+        let select_mod = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
 
         for idx in 0..(weeks * 7) {
             let day = grid_start + Duration::days(idx as i64);
@@ -345,31 +400,31 @@ impl TrellisApp {
                 0.12,
             );
 
-            let base = if in_month {
+            let mut base = if in_month {
                 PANEL
             } else {
                 mix(PANEL, BG, 0.55)
             };
-            let selected_base = if selected {
-                mix(base, ACCENT, 0.13)
-            } else {
-                base
-            };
-            let fill = mix(selected_base, CARD, hover * 0.8);
+            if is_today {
+                base = mix(base, RED, 0.14);
+            } else if selected {
+                base = mix(base, ACCENT, 0.13);
+            }
+            let fill = mix(base, CARD, hover * 0.8);
             let radius = CornerRadius::same(10);
             ui.painter().rect_filled(cell, radius, fill);
-            if selected {
+            if is_today {
+                ui.painter().rect_stroke(
+                    cell,
+                    radius,
+                    Stroke::new(1.4, alpha(RED, 155)),
+                    StrokeKind::Inside,
+                );
+            } else if selected {
                 ui.painter().rect_stroke(
                     cell,
                     radius,
                     Stroke::new(1.4, alpha(ACCENT, 190)),
-                    StrokeKind::Inside,
-                );
-            } else if is_today {
-                ui.painter().rect_stroke(
-                    cell,
-                    radius,
-                    Stroke::new(1.2, alpha(ACCENT, 95)),
                     StrokeKind::Inside,
                 );
             }
@@ -384,7 +439,7 @@ impl TrellisApp {
             };
             let center = pos2(cell.left() + 16.0, cell.top() + 15.0);
             if is_today {
-                ui.painter().circle_filled(center, 10.0, ACCENT);
+                ui.painter().circle_filled(center, 10.0, RED);
             }
             let g = galley_single(
                 ui,
@@ -431,6 +486,7 @@ impl TrellisApp {
                 let mut drag_start: Option<Id> = None;
                 let mut chip_click: Option<(Id, Rect)> = None;
                 let mut chip_toggled: Option<Id> = None;
+                let mut chip_select: Option<Id> = None;
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(chips_rect)
@@ -439,7 +495,8 @@ impl TrellisApp {
                         ui.set_clip_rect(cell.intersect(chips_rect));
                         ui.spacing_mut().item_spacing = vec2(0.0, chip_gap);
                         for row in rows.iter().take(show_n) {
-                            let info = Self::chip_info_for(row, today, false);
+                            let mut info = Self::chip_info_for(row, today, false);
+                            info.selected = self.selected_tasks.contains(&row.id);
                             let cr = chip(
                                 ui,
                                 &info,
@@ -447,7 +504,9 @@ impl TrellisApp {
                                 chips_rect.width(),
                                 chip_h,
                             );
-                            if cr.toggled {
+                            if cr.response.clicked() && select_mod {
+                                chip_select = Some(row.id.clone());
+                            } else if cr.toggled {
                                 chip_toggled = Some(row.id.clone());
                             } else if cr.response.clicked() {
                                 chip_click = Some((row.id.clone(), cr.response.rect));
@@ -476,27 +535,22 @@ impl TrellisApp {
                         }
                     },
                 );
-                if let Some(id) = drag_start {
-                    pending_drag = Some((id, day));
-                }
-                if let Some(id) = chip_toggled {
+                if let Some(id) = chip_select {
+                    pending_select_task = Some(id);
+                    chip_used = true;
+                } else if let Some(id) = chip_toggled {
                     pending_toggle = Some((id, day));
                     chip_used = true;
-                }
-                if let Some((id, crect)) = chip_click {
+                } else if let Some((id, crect)) = chip_click {
                     pending_popup = Some((id, crect.left_bottom() + vec2(0.0, 6.0)));
                     chip_used = true;
                 }
+                if let Some(id) = drag_start {
+                    pending_drag = Some((id, day));
+                }
             }
 
-            if !chip_used {
-                if cell_resp.double_clicked() {
-                    pending_open_day = Some(day);
-                    pending_select = Some(day);
-                } else if cell_resp.clicked() {
-                    pending_select = Some(day);
-                }
-            } else if pending_popup.is_none() {
+            if !chip_used && cell_resp.clicked() {
                 pending_select = Some(day);
             }
         }
@@ -507,12 +561,12 @@ impl TrellisApp {
         if let Some((id, from)) = pending_drag {
             self.start_drag(&id, Some(from));
         }
-        if let Some(d) = pending_open_day {
+        if let Some(id) = pending_select_task {
+            self.toggle_task_selection(&id);
+        }
+        if let Some(d) = pending_select {
             self.anchor = d;
-            self.view = ViewMode::Day;
-            self.task_popup = None;
-        } else if let Some(d) = pending_select {
-            self.anchor = d;
+            self.selected_tasks.clear();
         }
         if let Some((id, pos)) = pending_popup {
             self.open_task_popup(&id, pos, &ctx);

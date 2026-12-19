@@ -820,6 +820,24 @@ impl Db {
         Some(DeleteUndo::Task { index, task })
     }
 
+    /// Remove several tasks at once, keeping enough to restore them all with Ctrl+Z.
+    pub fn take_tasks(&mut self, ids: &[Id]) -> Option<DeleteUndo> {
+        let mut items = Vec::new();
+        for i in (0..self.tasks.len()).rev() {
+            if ids.contains(&self.tasks[i].id) {
+                items.push((i, self.tasks.remove(i)));
+            }
+        }
+        match items.len() {
+            0 => None,
+            1 => {
+                let (index, task) = items.pop().unwrap();
+                Some(DeleteUndo::Task { index, task })
+            }
+            _ => Some(DeleteUndo::Tasks { items }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn add_task(
         &mut self,
@@ -1325,6 +1343,9 @@ pub enum DeleteUndo {
         index: usize,
         task: Task,
     },
+    Tasks {
+        items: Vec<(usize, Task)>,
+    },
     Notes {
         label: String,
         items: Vec<(usize, Note)>,
@@ -1357,6 +1378,18 @@ impl DeleteUndo {
                     task.title.clone()
                 }
             }
+            DeleteUndo::Tasks { items } => {
+                if items.len() == 1 {
+                    let title = &items[0].1.title;
+                    if title.trim().is_empty() {
+                        "task".into()
+                    } else {
+                        title.clone()
+                    }
+                } else {
+                    format!("{} tasks", items.len())
+                }
+            }
             DeleteUndo::Notes { label, .. } => label.clone(),
             DeleteUndo::Project { project, .. } => project.name.clone(),
             DeleteUndo::CreatedTask { label, .. } => label.clone(),
@@ -1378,6 +1411,9 @@ impl DeleteUndo {
         match self {
             DeleteUndo::Task { index, task } => {
                 db.tasks.insert(index.min(db.tasks.len()), task);
+            }
+            DeleteUndo::Tasks { items } => {
+                restore_items(&mut db.tasks, items);
             }
             DeleteUndo::Notes { items, .. } => {
                 restore_items(&mut db.notes, items);
@@ -1978,6 +2014,20 @@ mod tests {
         assert_eq!(child_titles, vec!["C1", "C2"]);
         // Cannot reorder across levels.
         assert!(!db.move_note_relative(&c1.id, &n1.id, false));
+    }
+
+    #[test]
+    fn multi_task_delete_restores_original_order() {
+        let mut db = Db::seed();
+        let p = db.add_project("projects", "A");
+        let t1 = db.add_task(&p.id, "One", d(2026, 12, 18), Repeat::None, None);
+        let _t2 = db.add_task(&p.id, "Two", d(2026, 12, 18), Repeat::None, None);
+        let t3 = db.add_task(&p.id, "Three", d(2026, 12, 18), Repeat::None, None);
+        let before: Vec<Id> = db.tasks.iter().map(|t| t.id.clone()).collect();
+        let undo = db.take_tasks(&[t1.id.clone(), t3.id.clone()]).unwrap();
+        assert_eq!(db.tasks.iter().filter(|t| t.project == p.id).count(), 1);
+        undo.restore(&mut db);
+        assert_eq!(db.tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), before);
     }
 
     #[test]

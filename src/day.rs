@@ -1,5 +1,5 @@
 //! Selected-day checklist: overdue, due, planned tasks, add form, and the
-//! floating task details popup opened by double-clicking a task.
+//! floating task details popup opened by clicking a task.
 
 use crate::day_view::DAY_START_MIN;
 use crate::model::*;
@@ -123,7 +123,7 @@ fn task_title_resp(
         |ui| text_trunc_drag(ui, &row.title, 14.0, color, title_w - 4.0, strike),
     )
     .inner
-    .on_hover_text("Double-click for task info · Drag to reschedule")
+    .on_hover_text("Click for task info · Ctrl+click to select · Drag to reschedule")
 }
 
 impl TrellisApp {
@@ -147,9 +147,6 @@ impl TrellisApp {
         };
         let today = today();
         let opened = popup.opened;
-        // Capture before combo/date popups process this frame's click: selecting an
-        // option in a nested popup must not dismiss the whole task popup.
-        let nested_popup_open = ctx.any_popup_open() || self.date_pick.is_some();
         let mut close = false;
         let mut delete = false;
         let fallback_wd = self.db.tasks[idx]
@@ -453,6 +450,7 @@ impl TrellisApp {
 
         if delete {
             self.db.delete_task(&popup.task);
+            self.selected_tasks.remove(&popup.task);
             self.task_popup = None;
             self.mark_dirty();
             return;
@@ -463,11 +461,14 @@ impl TrellisApp {
         }
 
         // Dismiss when clicking elsewhere; keep open while a nested picker/combo is active.
+        // Check nested state after the popup body was laid out, because egui populates
+        // `any_popup_open` during the pass rather than at its start.
         let popup_rect = area.response.rect;
+        let nested_popup_open = ctx.any_popup_open() || self.date_pick.is_some();
         let now = now_time(ctx);
         let mut dismiss = false;
         if now > opened + 0.08 {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !nested_popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 dismiss = true;
             }
             if !nested_popup_open && ctx.input(|i| i.pointer.any_pressed()) {
@@ -497,20 +498,106 @@ impl TrellisApp {
             Vec::new()
         };
         let ctx = ui.ctx().clone();
+
+        // Collapsed: a single clickable title bar; pressing it expands the full checklist.
+        if self.day_panel_collapsed {
+            let width = ui.available_width().max(120.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+            let hover = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1);
+            if hover > 0.01 {
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(7),
+                    mix(Color32::TRANSPARENT, CARD_HI, hover),
+                );
+            }
+            // Right-pointing chevron (click to expand).
+            let c = pos2(rect.left() + 12.0, rect.center().y);
+            let arrow_col = mix(MUTED, TEXT, hover);
+            let st = Stroke::new(1.6, arrow_col);
+            ui.painter()
+                .line_segment([pos2(c.x - 2.2, c.y - 4.0), pos2(c.x + 1.6, c.y)], st);
+            ui.painter()
+                .line_segment([pos2(c.x - 2.2, c.y + 4.0), pos2(c.x + 1.6, c.y)], st);
+
+            let mut title = day.format("%A, %B %-d").to_string();
+            if day == today {
+                title.push_str(" \u{00b7} Today");
+            } else if day == today + Duration::days(1) {
+                title.push_str(" \u{00b7} Tomorrow");
+            } else if day == today - Duration::days(1) {
+                title.push_str(" \u{00b7} Yesterday");
+            }
+            let title_color = if day == today {
+                mix(TEXT, RED, 0.32)
+            } else {
+                TEXT
+            };
+            let total = rows.len();
+            let done = rows.iter().filter(|r| r.done).count();
+            let right_w = if total > 0 { 90.0 } else { 0.0 };
+            let title_max = (rect.width() - 34.0 - right_w).max(40.0);
+            let g = galley_single(
+                ui,
+                &title,
+                FontId::new(14.5, FontFamily::Proportional),
+                title_color,
+                title_max,
+            );
+            ui.painter().galley(
+                pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0),
+                g,
+                title_color,
+            );
+            if total > 0 {
+                let all_done = done == total;
+                let txt = format!("{done} / {total} done");
+                let col = if all_done { GREEN } else { MUTED };
+                let font = FontId::new(12.0, FontFamily::Proportional);
+                let tw = text_width(ui, &txt, font.clone()) + 1.0;
+                let tg = galley_single(ui, &txt, font, col, tw);
+                ui.painter().galley(
+                    pos2(
+                        rect.right() - 12.0 - tg.size().x,
+                        rect.center().y - tg.size().y / 2.0,
+                    ),
+                    tg,
+                    col,
+                );
+            }
+            let resp = resp.on_hover_text("Show day tasks");
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.day_panel_collapsed = false;
+            }
+            return;
+        }
+
         let mut pending_drag: Option<(Id, Option<NaiveDate>)> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
+        let mut pending_select_task: Option<Id> = None;
+        let select_mod = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
 
         // Header
+        let mut collapse_now = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            if disclosure(ui, true, MUTED)
+                .on_hover_text("Hide day tasks")
+                .clicked()
+            {
+                collapse_now = true;
+            }
             ui.label(
                 RichText::new(day.format("%A, %B %-d").to_string())
                     .size(18.0)
                     .strong()
-                    .color(TEXT),
+                    .color(if day == today { mix(TEXT, RED, 0.28) } else { TEXT }),
             );
             if day == today {
-                tag(ui, "Today", ACCENT, false);
+                tag(ui, "Today", RED, false);
             } else if day == today + Duration::days(1) {
                 tag(ui, "Tomorrow", MUTED, false);
             } else if day == today - Duration::days(1) {
@@ -536,6 +623,10 @@ impl TrellisApp {
                 }
             });
         });
+        if collapse_now {
+            self.day_panel_collapsed = true;
+            return;
+        }
         ui.add_space(2.0);
 
         let add_h = if matches!(self.new_repeat, Repeat::Weekly(_)) {
@@ -560,7 +651,7 @@ impl TrellisApp {
                         let mut toggle = false;
                         let mut move_to: Option<NaiveDate> = None;
                         let mut del = false;
-                        ui.horizontal(|ui| {
+                        let row_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             if check_box(ui, row.done, row.color, 18.0).clicked() {
                                 toggle = true;
@@ -575,10 +666,14 @@ impl TrellisApp {
                                 ));
                             }
                             if title_resp.clicked() {
-                                pending_popup = Some((
-                                    row.id.clone(),
-                                    title_resp.rect.left_bottom() + vec2(0.0, 6.0),
-                                ));
+                                if select_mod {
+                                    pending_select_task = Some(row.id.clone());
+                                } else {
+                                    pending_popup = Some((
+                                        row.id.clone(),
+                                        title_resp.rect.left_bottom() + vec2(0.0, 6.0),
+                                    ));
+                                }
                             }
                             if row.time.is_some() {
                                 tag(ui, &format_duration(row.duration_min), MUTED, false)
@@ -602,6 +697,9 @@ impl TrellisApp {
                                 }
                             });
                         });
+                        if self.selected_tasks.contains(&row.id) {
+                            selection_outline(ui, row_resp.response.rect);
+                        }
                         if toggle {
                             self.toggle_task(&row.id, today);
                         }
@@ -623,7 +721,7 @@ impl TrellisApp {
                     ui.label(RichText::new("DUE").size(10.5).strong().color(AMBER));
                     for row in &due_rows {
                         let mut toggle = false;
-                        ui.horizontal(|ui| {
+                        let row_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             if check_box(ui, row.done, row.color, 18.0).clicked() {
                                 toggle = true;
@@ -638,10 +736,14 @@ impl TrellisApp {
                                 ));
                             }
                             if title_resp.clicked() {
-                                pending_popup = Some((
-                                    row.id.clone(),
-                                    title_resp.rect.left_bottom() + vec2(0.0, 6.0),
-                                ));
+                                if select_mod {
+                                    pending_select_task = Some(row.id.clone());
+                                } else {
+                                    pending_popup = Some((
+                                        row.id.clone(),
+                                        title_resp.rect.left_bottom() + vec2(0.0, 6.0),
+                                    ));
+                                }
                             }
                             let (d, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                             ui.painter().circle_filled(d.center(), 3.0, row.color);
@@ -660,6 +762,9 @@ impl TrellisApp {
                                 }
                             });
                         });
+                        if self.selected_tasks.contains(&row.id) {
+                            selection_outline(ui, row_resp.response.rect);
+                        }
                         if toggle {
                             self.toggle_task(&row.id, day);
                         }
@@ -720,10 +825,14 @@ impl TrellisApp {
                             ));
                         }
                         if title_resp.clicked() {
-                            pending_popup = Some((
-                                row.id.clone(),
-                                title_resp.rect.left_bottom() + vec2(0.0, 6.0),
-                            ));
+                            if select_mod {
+                                pending_select_task = Some(row.id.clone());
+                            } else {
+                                pending_popup = Some((
+                                    row.id.clone(),
+                                    title_resp.rect.left_bottom() + vec2(0.0, 6.0),
+                                ));
+                            }
                         }
                         let (d, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(d.center(), 3.0, row.color);
@@ -762,6 +871,9 @@ impl TrellisApp {
                     });
                     self.day_task_rects
                         .push((row.id.clone(), row_resp.response.rect));
+                    if self.selected_tasks.contains(&row.id) {
+                        selection_outline(ui, row_resp.response.rect);
+                    }
                     if toggle {
                         self.toggle_task(&row.id, day);
                     }
@@ -778,6 +890,7 @@ impl TrellisApp {
 
                 if let Some(id) = pending_delete {
                     self.db.delete_task(&id);
+                    self.selected_tasks.remove(&id);
                     if let Some(p) = &self.task_popup {
                         if p.task == id {
                             self.task_popup = None;
@@ -787,6 +900,9 @@ impl TrellisApp {
                 }
             });
 
+        if let Some(id) = pending_select_task {
+            self.toggle_task_selection(&id);
+        }
         if let Some((id, from)) = pending_drag {
             self.start_drag(&id, from);
         }

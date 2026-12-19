@@ -422,6 +422,19 @@ pub fn progress_bar(ui: &mut Ui, width: f32, height: f32, ratio: f32, color: Col
     }
 }
 
+/// Highlight behind a checklist/project task row that is Ctrl+clicked.
+pub fn selection_outline(ui: &Ui, rect: egui::Rect) {
+    let r = rect.expand2(vec2(4.0, 1.0));
+    ui.painter()
+        .rect_filled(r, CornerRadius::same(6), alpha(ACCENT, 20));
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(6),
+        Stroke::new(1.0, alpha(ACCENT, 150)),
+        StrokeKind::Inside,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Task chip (used in month cells and week rows)
 // ---------------------------------------------------------------------------
@@ -433,6 +446,8 @@ pub struct ChipInfo {
     /// Small right-aligned text, e.g. "due Fri".
     pub tag: Option<(String, Color32)>,
     pub draggable: bool,
+    /// Part of the current Ctrl+click multi-selection.
+    pub selected: bool,
 }
 
 /// Width a chip needs to show its checkbox, full title and tag (before clamping).
@@ -491,10 +506,20 @@ pub fn chip(
     } else {
         mix(CARD, color, 0.17)
     };
-    let fill = mix(base, mix(CARD, color, 0.33), hover);
+    let mut fill = mix(base, mix(CARD, color, 0.33), hover);
+    if info.selected {
+        fill = mix(fill, ACCENT, 0.22);
+    }
     let radius = CornerRadius::same(6);
     ui.painter().rect_filled(rect, radius, fill);
-    if resp.hovered() || resp.dragged() {
+    if info.selected {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.8, alpha(ACCENT, 240)),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() || resp.dragged() {
         ui.painter().rect_stroke(
             rect,
             radius,

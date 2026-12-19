@@ -394,6 +394,8 @@ impl TrellisApp {
         let mut pending_toggle: Option<Id> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
         let mut pending_drag: Option<Id> = None;
+        let mut pending_select_task: Option<Id> = None;
+        let select_mod = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
 
         if tasks.is_empty() {
             Frame::NONE
@@ -475,15 +477,22 @@ impl TrellisApp {
                                 pending_drag = Some(row.id.clone());
                             }
                             if title_resp.clicked() {
-                                pending_popup = Some((
-                                    row.id.clone(),
-                                    title_resp.rect.left_bottom() + vec2(0.0, 6.0),
-                                ));
+                                if select_mod {
+                                    pending_select_task = Some(row.id.clone());
+                                } else {
+                                    pending_popup = Some((
+                                        row.id.clone(),
+                                        title_resp.rect.left_bottom() + vec2(0.0, 6.0),
+                                    ));
+                                }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 text_trunc(ui, &status, 11.0, status_color, status_w, false);
                             });
                         });
+                        if self.selected_tasks.contains(&row.id) {
+                            selection_outline(ui, row_resp.response.rect);
+                        }
                         self.project_task_rects
                             .push((row.id.clone(), row_resp.response.rect));
                     }
@@ -492,6 +501,9 @@ impl TrellisApp {
 
         if let Some(id) = pending_toggle {
             self.toggle_task(&id, today);
+        }
+        if let Some(id) = pending_select_task {
+            self.toggle_task_selection(&id);
         }
         if let Some(id) = pending_drag {
             let from = self
