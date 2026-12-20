@@ -1,11 +1,13 @@
 //! Calendar views: Day timeline (in day_view.rs), scrollable vertical Week agenda,
-//! and Month grid. Tasks can be clicked, ticked, dragged, or Ctrl+clicked to
-//! select several at once (then dragged to the trash together).
+//! and Month grid. Single-clicking a day selects it without moving the view;
+//! double-clicking a day opens its full Day view. Tasks can be clicked, ticked,
+//! dragged, or Ctrl+clicked to select several at once (then dragged to the trash together).
 
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::*;
 use crate::TrellisApp;
+use crate::ViewMode;
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin,
@@ -31,6 +33,7 @@ impl TrellisApp {
         let today = today();
         let ctx = ui.ctx().clone();
         let mut pending_select: Option<NaiveDate> = None;
+        let mut pending_open_day: Option<NaiveDate> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
         let mut pending_toggle: Option<(Id, NaiveDate)> = None;
         let mut pending_drag: Option<(Id, NaiveDate)> = None;
@@ -292,8 +295,12 @@ impl TrellisApp {
                         }
                     }
 
-                    if !chip_used && cell_resp.clicked() {
-                        pending_select = Some(day);
+                    if !chip_used {
+                        if cell_resp.double_clicked() {
+                            pending_open_day = Some(day);
+                        } else if cell_resp.clicked() {
+                            pending_select = Some(day);
+                        }
                     }
                 }
             }
@@ -312,7 +319,12 @@ impl TrellisApp {
         if let Some(id) = pending_select_task {
             self.toggle_task_selection(&id);
         }
-        if let Some(d) = pending_select {
+        if let Some(d) = pending_open_day {
+            self.anchor = d;
+            self.view = ViewMode::Day;
+            self.task_popup = None;
+            self.selected_tasks.clear();
+        } else if let Some(d) = pending_select {
             self.anchor = d;
             self.selected_tasks.clear();
         }
@@ -366,6 +378,7 @@ impl TrellisApp {
 
         let grid_top = area.top() + header_h;
         let mut pending_select: Option<NaiveDate> = None;
+        let mut pending_open_day: Option<NaiveDate> = None;
         let mut pending_popup: Option<(Id, Pos2)> = None;
         let mut pending_toggle: Option<(Id, NaiveDate)> = None;
         let mut pending_drag: Option<(Id, NaiveDate)> = None;
@@ -550,8 +563,12 @@ impl TrellisApp {
                 }
             }
 
-            if !chip_used && cell_resp.clicked() {
-                pending_select = Some(day);
+            if !chip_used {
+                if cell_resp.double_clicked() {
+                    pending_open_day = Some(day);
+                } else if cell_resp.clicked() {
+                    pending_select = Some(day);
+                }
             }
         }
 
@@ -564,7 +581,12 @@ impl TrellisApp {
         if let Some(id) = pending_select_task {
             self.toggle_task_selection(&id);
         }
-        if let Some(d) = pending_select {
+        if let Some(d) = pending_open_day {
+            self.anchor = d;
+            self.view = ViewMode::Day;
+            self.task_popup = None;
+            self.selected_tasks.clear();
+        } else if let Some(d) = pending_select {
             self.anchor = d;
             self.selected_tasks.clear();
         }
