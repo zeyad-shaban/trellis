@@ -204,6 +204,7 @@ pub struct TrellisApp {
     pub slot_select: Option<SlotSelect>,
 
     // add-task form
+    pub new_project: Option<Id>,
     pub new_title: String,
     pub new_repeat: Repeat,
     pub new_deadline: Option<NaiveDate>,
@@ -403,6 +404,7 @@ impl TrellisApp {
             day_timeline: None,
             slot_select: None,
 
+            new_project: None,
             new_title: String::new(),
             new_repeat: Repeat::None,
             new_deadline: None,
@@ -687,8 +689,7 @@ impl TrellisApp {
     }
 
     /// Add an unscheduled task straight to a project (from the project panel).
-    pub fn submit_project_task(&mut self, project: &str) {
-        let title = self.new_project_task_title.trim().to_string();
+    pub fn submit_project_task(&mut self, project: &str) {        let title = self.new_project_task_title.trim().to_string();
         if title.is_empty() {
             return;
         }

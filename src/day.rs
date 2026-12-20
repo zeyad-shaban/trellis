@@ -918,7 +918,11 @@ impl TrellisApp {
     fn add_task_form(&mut self, ui: &mut Ui) {
         let day = self.anchor;
         let ctx = ui.ctx().clone();
-        let mut proj_id = self.default_project();
+        let mut proj_id = self
+            .new_project
+            .clone()
+            .filter(|id| self.db.project(id).is_some())
+            .or_else(|| self.default_project());
 
         let resp = ui.add(
             egui::TextEdit::singleline(&mut self.new_title)
@@ -963,6 +967,7 @@ impl TrellisApp {
                     }
                 });
             if let Some(c) = chosen {
+                self.new_project = Some(c.clone());
                 proj_id = Some(c);
             }
 
